@@ -39,7 +39,7 @@ type Harness = (typeof HARNESSES)[number];
 const FROZEN_AT = Date.UTC(2026, 10, 18, 15, 42);
 
 /** Adds a Personal profile owning ~/code, shown on startup, and an empty
- * Work profile, so the sidebar shows its profile button. Every harness
+ * Work profile, so the sidebar shows its row of profiles. Every harness
  * directory exists, as a configured profile needs. */
 function profiles(home: string): void {
   for (const dir of [".claude", ".codex", ".pi/agent", "work/.claude", "work/.codex", "work/.pi"]) {

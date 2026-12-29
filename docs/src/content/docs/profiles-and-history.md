@@ -60,9 +60,11 @@ A few important details about how profile isolation works:
 
 ### Switching profiles & moving projects
 
-When you have two or more profiles configured, a profile button appears at the top of the sidebar with the active profile's color dot and name.
+When you have two or more profiles configured, a row at the bottom of the sidebar shows the active profile's color dot and name, and a dot for each other profile. An amber mark on a dot means an agent or automation in that profile needs you.
 
-- **Open the profile switcher**: Click the sidebar profile button, press `⇧⌘U` (macOS), use `Prefix` + `⌃P`, or run **Switch profile** from the command palette. The switcher shows each profile's roots, live agent count, and whether any agents or automations in another profile need you.
+- **Swipe between profiles** (macOS and Windows): Swipe sideways with two fingers on a trackpad over the sidebar's list to bring in the next or previous profile, in the order of your config. Let go past halfway to switch; on macOS a flick is enough. A sidebar that lists several machines has no swipe.
+- **Click a dot**: Switches straight to that profile. Hover over it to see the profile's name.
+- **Open the profile switcher**: Click the active profile's name, press `⇧⌘U` (macOS), use `Prefix` + `⌃P`, or run **Switch profile** from the command palette. The switcher shows each profile's roots, live agent count, and whether any agents or automations in another profile need you.
 - **Jump back to the previous profile**: Press `⇧⌘J` (macOS) or run **Last profile** from the command palette to flip straight back without opening the switcher.
 - **Move a project**: Right-click a project in the sidebar to move it to another profile. Future agents and terminals in that project will use the new profile's accounts, while existing sessions keep the profile they were started in.
 

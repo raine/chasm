@@ -4,6 +4,7 @@ use gpui::{TestAppContext, VisualTestContext};
 
 use super::super::sidebar_view::tests::{index_events, mount};
 use super::super::tests::{ack, id, last_acted, serve_chats, workspace_events_for_profile};
+use super::super::worktree_tests::done;
 use super::super::*;
 use super::Destination;
 use crate::chooser::{Chooser, Target};
@@ -358,6 +359,271 @@ fn switch(shell: &Entity<Shell>, cx: &mut VisualTestContext, profile: &str, at: 
             draft_rev: None,
         },
     );
+}
+
+/// Two fingers at `at` move `(dx, dy)`, a while after what they did last.
+fn scroll_xy(
+    cx: &mut VisualTestContext,
+    at: gpui::Point<Pixels>,
+    dx: f32,
+    dy: f32,
+    touch_phase: gpui::TouchPhase,
+) {
+    cx.advance_clock(std::time::Duration::from_millis(100));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(dx), px(dy))),
+        touch_phase,
+        ..Default::default()
+    });
+    cx.run_until_parked_with_frame();
+}
+
+/// Two fingers at `at` move `dx` sideways, a while after what they did last.
+fn scroll(
+    cx: &mut VisualTestContext,
+    at: gpui::Point<Pixels>,
+    dx: f32,
+    touch_phase: gpui::TouchPhase,
+) {
+    scroll_xy(cx, at, dx, 0., touch_phase);
+}
+
+fn swipe(cx: &mut VisualTestContext, at: gpui::Point<Pixels>, dx: f32) {
+    scroll(cx, at, 0., gpui::TouchPhase::Started);
+    scroll(cx, at, dx, gpui::TouchPhase::Moved);
+    scroll(cx, at, 0., gpui::TouchPhase::Ended);
+}
+
+/// The switch last asked of chasmd, which is to `to`.
+fn asked_for(cx: &mut VisualTestContext, to: &str) -> ActionId {
+    let (action, asked) = last_acted(cx, |a| matches!(a, Action::SetActiveProfile { .. })).unwrap();
+    assert!(matches!(asked, Action::SetActiveProfile { profile } if profile == to));
+    action
+}
+
+/// Swipes from home to work, before it in the config. Returns the switch
+/// it asks chasmd for, which its page waits for.
+fn swipe_to_work(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> ActionId {
+    let at = cx.debug_bounds("sidebar-page-home").unwrap().center();
+    swipe(cx, at, 200.);
+    draw_frames(cx);
+    let (offset, beside) = page_at(shell, cx);
+    assert!(offset > 300. && beside.as_deref() == Some("work"));
+    asked_for(cx, "work")
+}
+
+/// How far the sidebar's page is off its place, and whose is beside it.
+fn page_at(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> (f32, Option<String>) {
+    shell.read_with(cx, |shell, cx| {
+        let (at, beside) = shell.sidebar.as_ref().unwrap().0.read(cx).page_at();
+        (at, beside.map(str::to_owned))
+    })
+}
+
+/// Draws frames until none is asked for.
+fn draw_frames(cx: &mut VisualTestContext) {
+    for _ in 0..200 {
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(std::time::Duration::from_millis(16));
+        if !cx.run_frame() {
+            return;
+        }
+    }
+    panic!("it never settles");
+}
+
+#[gpui::test]
+fn a_swipe_over_the_sidebar_switches_profile(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    let at = cx.debug_bounds("sidebar-page-home").unwrap().center();
+    let to_work = swipe_to_work(&shell, cx);
+    // No other starts while the switch is on its way.
+    swipe(cx, at, -200.);
+    assert_eq!(asked_for(cx, "work"), to_work);
+    assert!(page_at(&shell, cx).0 > 300.);
+    publish_for(cx, 3, true, Some("work".into()));
+    ack(cx, to_work, done(None));
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
+    shows(&shell, cx, "work", Selection::Agent(id(3)));
+
+    // The other way, to the profile after it.
+    swipe(cx, at, -200.);
+    let to_home = asked_for(cx, "home");
+    publish_for(cx, 1, true, Some("home".into()));
+    ack(cx, to_home, done(None));
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
+    shows(&shell, cx, "home", Selection::Agent(id(1)));
+}
+
+#[gpui::test]
+fn a_tall_sidebar_both_swipes_profiles_and_bounces_vertically(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    let hub = cx.update(|_, cx| SyncHub::global(cx));
+    // Add enough projects in home to make the sidebar scrollable so ListBounce is active.
+    let mut extra = Vec::new();
+    for n in 0..12u8 {
+        let project_id = format!("extra-{n}");
+        let name = format!("Extra {n}");
+        let path = format!("/extra-{n}");
+        extra.push(of("home", project(&project_id, &name, &path)));
+        extra.push(worktree(&project_id, &path, Some("main"), true));
+        extra.push(of(
+            "home",
+            session(20 + n, &path, Some(&project_id), SessionStatus::Idle {}),
+        ));
+    }
+    hub.update(cx, |hub, cx| {
+        let index = hub.handle(&Topic::Index {}).unwrap();
+        hub.apply_events(index_events(index, false, 1, extra), cx);
+    });
+    cx.run_until_parked_with_frame();
+
+    let metrics = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, cx| {
+            shell.sidebar.as_ref().unwrap().0.read(cx).scroll_metrics()
+        })
+    };
+    let (max_y, _, _) = metrics(cx);
+    assert!(max_y > 0., "sidebar should scroll (max_y={max_y})");
+
+    let at = cx.debug_bounds("sidebar-page-home").unwrap().center();
+    // Vertical stretch at the top works, and sideways wobble doesn't hijack it.
+    scroll_xy(cx, at, 0., 0., gpui::TouchPhase::Started);
+    scroll_xy(cx, at, 0., 60., gpui::TouchPhase::Moved);
+    assert!(metrics(cx).2 > 0., "vertical stretch should engage");
+    scroll_xy(cx, at, 200., 0., gpui::TouchPhase::Moved);
+    assert_eq!(page_at(&shell, cx), (0., None));
+    scroll_xy(cx, at, 0., 0., gpui::TouchPhase::Ended);
+    cx.advance_clock(std::time::Duration::from_secs(2));
+    draw_frames(cx);
+    assert_eq!(metrics(cx).2, 0., "vertical stretch should return");
+
+    // Vertical scrolling down works too.
+    scroll_xy(cx, at, 0., 0., gpui::TouchPhase::Started);
+    scroll_xy(cx, at, 0., -80., gpui::TouchPhase::Moved);
+    scroll_xy(cx, at, 0., 0., gpui::TouchPhase::Ended);
+    assert!(metrics(cx).1 > 0., "sidebar should scroll down");
+
+    // Sideways swipe still switches profile while ListBounce is active.
+    let to_work = swipe_to_work(&shell, cx);
+    publish_for(cx, 3, true, Some("work".into()));
+    ack(cx, to_work, done(None));
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
+    assert_eq!(metrics(cx).2, 0.);
+    shows(&shell, cx, "work", Selection::Agent(id(3)));
+}
+
+#[gpui::test]
+fn the_page_comes_back_from_a_swipe_chasmd_rejects(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    let action = swipe_to_work(&shell, cx);
+    let reason = chasm_protocol::Rejection::NotFound {};
+    ack(cx, action, ActResult::Rejected { reason });
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.profile.as_deref(), Some("home"));
+        assert!(shell.notice.is_some());
+    });
+}
+
+/// Another window switched back before chasmd read the profile to show.
+#[gpui::test]
+fn the_page_comes_back_from_a_swipe_that_lost(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    let action = swipe_to_work(&shell, cx);
+    ack(cx, action, done(None));
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
+}
+
+#[gpui::test]
+fn another_switch_takes_over_from_a_swipe(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    swipe_to_work(&shell, cx);
+    shell.update(cx, |shell, cx| assert!(shell.switch_profile("home", cx)));
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
+}
+
+#[gpui::test]
+fn clicking_the_profile_indicator_opens_the_switcher_and_switches_profile(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    let shown = cx.debug_bounds("profile-shown").unwrap().center();
+    cx.simulate_click(shown, gpui::Modifiers::none());
+    cx.run_until_parked_with_frame();
+    assert!(shell.read_with(cx, |shell, _| shell.switcher.is_some()));
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked_with_frame();
+    assert!(shell.read_with(cx, |shell, _| shell.switcher.is_none()));
+
+    let dot = cx.debug_bounds("profile-dot-work").unwrap().center();
+    cx.simulate_click(dot, gpui::Modifiers::none());
+    cx.run_until_parked_with_frame();
+    asked_for(cx, "work");
+}
+
+#[gpui::test]
+fn swipe_under_reduce_motion_switches_without_animating(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    draw_frames(cx);
+    let rest = cx.debug_bounds("sidebar-page-home").unwrap();
+    let at = rest.center();
+    scroll(cx, at, 0., gpui::TouchPhase::Started);
+    scroll(cx, at, 200., gpui::TouchPhase::Moved);
+    assert_eq!(cx.debug_bounds("sidebar-page-home").unwrap(), rest);
+    assert!(cx.debug_bounds("sidebar-page-work").is_none());
+    scroll(cx, at, 0., gpui::TouchPhase::Ended);
+    asked_for(cx, "work");
+    assert_eq!(page_at(&shell, cx), (0., None));
+}
+
+#[gpui::test]
+fn swiping_while_disconnected_springs_back_on_release(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    let hub = cx.update(|_, cx| SyncHub::global(cx));
+    let before = hub.read_with(cx, |hub, _| hub.acted().len());
+    let lost = chasm_client::Event::State(chasm_client::ConnState::Disconnected);
+    hub.update(cx, |hub, cx| hub.apply_events(vec![lost], cx));
+    cx.run_until_parked_with_frame();
+    let at = cx.debug_bounds("sidebar-page-home").unwrap().center();
+    swipe(cx, at, 200.);
+    assert!(acted_since(cx, before).is_empty());
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
+    assert!(shell.read_with(cx, |shell, _| shell.hint.is_some()));
+}
+
+/// The end of a swipe went missing, and the next scroll is another pane's.
+#[gpui::test]
+fn a_scroll_outside_the_sidebar_lets_go_of_its_page(cx: &mut TestAppContext) {
+    let (shell, mut cx) = two_profiles(cx);
+    let cx = &mut cx;
+    let hub = cx.update(|_, cx| SyncHub::global(cx));
+    let before = hub.read_with(cx, |hub, _| hub.acted().len());
+    let page = cx.debug_bounds("sidebar-page-home").unwrap();
+    scroll(cx, page.center(), 0., gpui::TouchPhase::Started);
+    scroll(cx, page.center(), 120., gpui::TouchPhase::Moved);
+    assert_eq!(page_at(&shell, cx), (120., Some("work".into())));
+    let outside = gpui::point(page.right() + px(100.), page.center().y);
+    swipe(cx, outside, 200.);
+    assert!(acted_since(cx, before).is_empty());
+    draw_frames(cx);
+    assert_eq!(page_at(&shell, cx), (0., None));
 }
 
 /// Presses `key`, which switches to `profile`. chasmd shows that profile's

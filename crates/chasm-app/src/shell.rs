@@ -3088,6 +3088,7 @@ impl Shell {
             }
             SidebarEvent::ToggleFocus => self.toggle_focus(cx),
             SidebarEvent::ShowAllProjects => self.set_focused(false, cx),
+            SidebarEvent::SwitchProfile(profile) => self.choose_profile(&profile, cx),
             // It needs the window, so it is taken where it arrives.
             SidebarEvent::OpenProject
             | SidebarEvent::SelectProject(_)
@@ -7928,8 +7929,13 @@ impl Shell {
         self.reconcile_resources(window, cx);
         self.reconcile_github(cx);
         self.advance_launch(window, cx);
-        // Before the menu and the sidebar, which draw what it keeps.
-        let model = self.ghost().map_or(&self.model, |g| &g.model).clone();
+        // Before the menu and the sidebar, which draw what it keeps. A swipe
+        // shows another profile's rows at once, but not over several machines.
+        let rows = match sidebar_override {
+            Some(_) => &self.model,
+            None => &self.all,
+        };
+        let model = self.ghost().map_or(rows, |g| &g.model).clone();
         self.project_icons
             .refresh(&model, self.sidebar_rev, window, cx);
         let covered = self.sidebar_covered();

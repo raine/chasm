@@ -326,7 +326,7 @@ fn neutral(row: &Row, archived: &mut bool) -> Option<Row> {
             });
             Some(Row::Worktree(w))
         }
-        // Names the profiles, for their button.
+        // Names the profiles, for their indicator.
         Row::Daemon(d) => Some(Row::Daemon(DaemonRow {
             phase: DaemonPhase::Ready {},
             harnesses: Vec::new(),

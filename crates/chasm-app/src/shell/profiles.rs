@@ -7,15 +7,17 @@ use std::rc::Rc;
 use chasm_model::{ActionId, WindowId};
 use chasm_protocol::layout::LayoutAction;
 use chasm_protocol::{ActResult, Action, ProjectId, WorktreeRef};
-use gpui::{AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
+use chasm_ui::swipe::{Side, Sides};
+use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
 
 use super::opening::{ChatAhead, Spot};
 use super::{Notice, Shell};
 use crate::actions::draft::describe;
 use crate::prefix::Held;
-use crate::sidebar::SidebarModel;
 use crate::sidebar::traversal;
-use crate::switcher::{self, ButtonState, Switcher, SwitcherEvent};
+use crate::sidebar::{self, SidebarModel};
+use crate::style;
+use crate::switcher::{self, IndicatorState, Switcher, SwitcherEvent};
 use crate::sync::Acked;
 use crate::workspace::{self, AgentIntent, Selection};
 
@@ -102,12 +104,47 @@ impl Shell {
             || !self.all.projects.iter().any(|p| &p.id == project)
     }
 
-    /// What the sidebar's profile button shows, if it shows.
-    pub(super) fn profile_button(&self) -> Option<ButtonState> {
-        if let Some(ghost) = self.ghost() {
-            return ButtonState::of(&ghost.model, ghost.view.profile.as_deref(), false);
-        }
-        ButtonState::of(&self.all, self.profile.as_deref(), self.switcher.is_some())
+    /// What the sidebar's profile indicator shows, if it shows.
+    pub(super) fn profile_indicator(&self, cx: &App) -> Option<IndicatorState> {
+        let indicator = match self.ghost() {
+            Some(ghost) => IndicatorState::of(&ghost.model, ghost.view.profile.as_deref(), false),
+            None => IndicatorState::of(&self.all, self.profile.as_deref(), self.switcher.is_some()),
+        };
+        Some(IndicatorState {
+            machine: self.on_machine(cx),
+            ..indicator?
+        })
+    }
+
+    /// The machine whose rows it shows, as "on two-a", if there are
+    /// several.
+    fn on_machine(&self, cx: &App) -> Option<String> {
+        crate::hosts::HostRegistry::try_global(cx)
+            .and_then(|r| r.read(cx).host_suffix(self.host.id()))
+    }
+
+    /// The sides a swipe can switch to; `None` while none may.
+    pub(super) fn swipe_sides(&self, cx: &App) -> Option<Sides> {
+        let still = self.launch_holds()
+            || self.sidebar_covered()
+            || self.switch_pending()
+            || cx.has_active_drag();
+        (self.all.multi() && !still).then(|| Sides {
+            previous: self.profile_beside(Side::Previous).is_some(),
+            next: self.profile_beside(Side::Next).is_some(),
+        })
+    }
+
+    /// The profile at that side of the one shown, in the config's order.
+    pub(super) fn profile_beside(&self, side: Side) -> Option<&str> {
+        let profiles = &self.all.profiles;
+        let shown = self.profile.as_ref()?;
+        let at = profiles.iter().position(|p| &p.id == shown)?;
+        let at = match side {
+            Side::Previous => at.checked_sub(1)?,
+            Side::Next => at + 1,
+        };
+        profiles.get(at).map(|p| p.id.as_str())
     }
 
     /// The profile the window shows, or is on its way to.
@@ -149,7 +186,7 @@ impl Shell {
         self.target_profile() != self.profile.as_deref()
     }
 
-    /// Opens the profile switcher under its button, or closes it. Not over
+    /// Opens the profile switcher over the indicator, or closes it. Not over
     /// a sheet, the chooser, the popup or a rename, which have the keys.
     pub(super) fn toggle_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.switcher.take() {
@@ -186,15 +223,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let restore = window.focused(cx);
-        let left = self.controls.inset();
+        // Over the status bar, and over the sidebar's foot while it shows.
+        let under = match self.sidebar_hidden {
+            true => 8.,
+            false => sidebar::FOOTER + switcher::INDICATOR,
+        };
+        let bottom = style::height::H26 + style::r(under);
         let entries = switcher::entries(&self.all);
         let path = asking.as_ref().map(|a| a.path.as_str());
-        let machine = crate::hosts::HostRegistry::try_global(cx).and_then(|r| {
-            let registry = r.read(cx);
-            registry.host_suffix(self.host.id())
+        let machine = self.on_machine(cx);
+        let view = cx.new(|cx| {
+            Switcher::new(entries, &active, path, bottom, window, cx).on_machine(machine)
         });
-        let view = cx
-            .new(|cx| Switcher::new(entries, &active, path, left, window, cx).on_machine(machine));
         let events = cx.subscribe_in(
             &view,
             window,
@@ -258,6 +298,11 @@ impl Shell {
             self.hint("chasmd isn't connected; the profile can't change now.", cx);
             return false;
         }
+        // It takes over from the one on its way, which may be a swipe's. No
+        // swipe asks for a switch meanwhile, whose sidebar would be busy.
+        if self.switch_pending() {
+            self.swipe_back(cx);
+        }
         // Stored even while an earlier store is on its way: the next
         // profile's replace them once it shows.
         if self.ui_dirty {
@@ -281,10 +326,14 @@ impl Shell {
     /// chasmd answered the `SetActiveProfile` `id`; nothing happens if it
     /// isn't the one on its way.
     fn switched(&mut self, id: ActionId, result: ActResult, cx: &mut Context<Self>) {
-        if self.switching.as_ref().is_none_or(|s| s.id != id) {
+        let Some(switch) = self.switching.take_if(|s| s.id == id) else {
             return;
+        };
+        // chasmd shows a profile before it answers: if it isn't this one, no
+        // rows come to take the place of the page swiped to.
+        if self.profile.as_ref() != Some(&switch.to) {
+            self.swipe_back(cx);
         }
-        self.switching = None;
         if let ActResult::Rejected { reason } = &result {
             self.pending_jump = None;
             self.cancel_navigation();
@@ -615,6 +664,7 @@ impl Shell {
         self.refocus = None;
         self.notice = None;
         self.pending_insert = None;
+        self.sort_held = None;
         // What waits on a place's profile was the last profile's to start.
         self.unplaced = None;
         self.assigning = None;

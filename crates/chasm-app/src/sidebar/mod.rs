@@ -68,6 +68,7 @@ use crate::prefix::Cmd;
 use crate::shell::DeviceMark;
 use crate::style;
 use crate::style::Typed as _;
+use crate::switcher::{self, IndicatorState};
 pub use crate::times::{ago, local_now, now_ms};
 use crate::titlebar;
 use crate::workspace::Selection;
@@ -253,8 +254,10 @@ pub enum SidebarEvent {
     StopRun(crate::workspace::RunKey),
     /// Turns focus mode on or off, as the palette's toggle-focus does.
     ToggleFocus,
-    /// The profile button: opens the switcher, or closes it.
+    /// The name of the profile shown: opens the switcher, or closes it.
     ToggleProfileSwitcher,
+    /// The dot of another profile, by its ID: shows that profile.
+    SwitchProfile(String),
     /// The top row's sidebar button: hides the sidebar.
     HideSidebar,
     /// Turns focus mode off.
@@ -1085,8 +1088,6 @@ pub struct TopRow<'a> {
     pub drag: &'a titlebar::Drag,
     /// Agents can be started.
     pub can_act: bool,
-    /// The profile button, with two profiles or more.
-    pub profile: Option<&'a crate::switcher::ButtonState>,
 }
 
 /// What a click in the sidebar does: [`SidebarEvent`]s go to it.
@@ -1248,16 +1249,54 @@ fn items_after_heading(focus: &FocusModel, p: usize) -> Option<bool> {
     )
 }
 
-/// Same chrome as [`render`], accepting pre-aggregated attention and
-/// archived counts for the multi-host sidebar.
+/// What the sidebar shows between its search field and its foot: the
+/// attention line over the `list` of [`item`]s.
+pub fn page(
+    attention: &focus::Summary,
+    list: AnyElement,
+    rest: Rest,
+    on_event: &OnEvent,
+    cx: &gpui::App,
+) -> Div {
+    page_of(attention, list, rest.attention_room, Some(on_event), cx)
+}
+
+/// [`page`] as a picture: no hover probe, click targets or key hint.
+pub fn picture_page(attention: &focus::Summary, list: AnyElement, cx: &gpui::App) -> Div {
+    page_of(attention, list, false, None, cx)
+}
+
+fn page_of(
+    attention: &focus::Summary,
+    list: AnyElement,
+    attention_room: bool,
+    on_event: Option<&OnEvent>,
+    cx: &gpui::App,
+) -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        // The attention line reaches up into it, and isn't cut off.
+        .pt(style::r(3.))
+        .flex()
+        .flex_col()
+        .children(attention_line(attention, on_event, cx))
+        .when(attention_room, |d| {
+            d.child(div().flex_none().h(style::r(ATTENTION_LINE)))
+        })
+        .child(list)
+}
+
+/// Same chrome as [`render`], accepting pre-aggregated archived counts for
+/// the multi-host sidebar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_multi(
-    attention: &focus::Summary,
     archived: &model::Archived,
     focused: bool,
     top: &TopRow,
-    list: AnyElement,
+    page: impl IntoElement,
     undo: Option<AnyElement>,
+    profiles: Option<&IndicatorState>,
     on_event: OnEvent,
     width: f32,
     sort: SidebarSort,
@@ -1276,24 +1315,22 @@ pub fn render_multi(
         .border_color(style::border())
         .child(top_row(top, focused, rest, &on_event))
         .child(search_field(&on_event, cx))
-        .children(attention_line(attention, &on_event, cx))
-        .when(rest.attention_room, |d| {
-            d.child(div().flex_none().h(style::r(ATTENTION_LINE)))
-        })
-        .child(list)
+        .child(page)
         .children(undo)
+        .children(profiles.map(|state| rest.control(switcher::indicator(state, &on_event))))
         .child(footer(archived, sort, rest, &on_event))
 }
 
-/// The sidebar around its scrolling `list` of [`item`]s: the top row
-/// and the search field over it, the undo toast and the History footer
+/// The sidebar around its scrolling [`page`]: the top row and the search
+/// field over it, the undo toast, the profiles and the History footer
 /// under it.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     focus: &FocusModel,
     top: &TopRow,
-    list: AnyElement,
+    page: impl IntoElement,
     undo: Option<AnyElement>,
+    profiles: Option<&IndicatorState>,
     on_event: OnEvent,
     width: f32,
     sort: SidebarSort,
@@ -1301,12 +1338,12 @@ pub fn render(
     cx: &gpui::App,
 ) -> Stateful<Div> {
     render_multi(
-        &focus.attention,
         &focus.archived,
         focus.focused,
         top,
-        list,
+        page,
         undo,
+        profiles,
         on_event,
         width,
         sort,
@@ -1325,7 +1362,7 @@ fn search_field(on_event: &OnEvent, cx: &gpui::App) -> Stateful<Div> {
         .flex_none()
         .mt(style::r(10.))
         .mx(style::r(8.))
-        .mb(style::r(8.))
+        .mb(style::r(5.))
         .h(style::r(30.))
         .pl(style::r(9.))
         .pr(style::r(6.))
@@ -1358,13 +1395,13 @@ pub const ATTENTION_LINE: f32 = 24.;
 /// next such agent; nothing while both are zero.
 fn attention_line(
     attention: &focus::Summary,
-    on_event: &OnEvent,
+    on_event: Option<&OnEvent>,
     cx: &gpui::App,
-) -> Option<Stateful<Div>> {
+) -> Option<AnyElement> {
     if attention.needs_you == 0 && attention.unread == 0 {
         return None;
     }
-    let count = |rank: AttentionRank, n: usize| {
+    let count = |rank: AttentionRank, n: usize| -> Option<AnyElement> {
         let (id, glyph, tone, number, words, tip) = match rank {
             AttentionRank::NeedsYou => (
                 "attention-needs-you",
@@ -1393,11 +1430,8 @@ fn attention_line(
                 ),
             ),
         };
-        let on_click = on_event.clone();
         (n > 0).then(|| {
-            div()
-                .id(id)
-                .children(crate::dev_control::maybe_target(|| id))
+            let pill = div()
                 .flex_none()
                 .flex()
                 .items_center()
@@ -1407,15 +1441,6 @@ fn attention_line(
                 .pr(style::r(7.))
                 .rounded(style::radius::R6)
                 .text_color(style::muted())
-                .cursor_pointer()
-                .hover(|s| s.bg(style::hover()).text_color(style::text()))
-                .active(|s| s.bg(style::press()).text_color(style::text()))
-                .tooltip_beside(move |_, cx| {
-                    crate::tooltip::text(format!("{tip}. Click for the next one"), cx)
-                })
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    on_click(SidebarEvent::NextAttention(rank), window, cx)
-                })
                 .child(icon(glyph, style::icon::I12).text_color(tone))
                 .child(
                     div()
@@ -1429,13 +1454,51 @@ fn attention_line(
                                 .child(SharedString::from(n.to_string())),
                         )
                         .child(words),
-                )
+                );
+            let Some(on_event) = on_event else {
+                return pill.into_any_element();
+            };
+            let on_click = on_event.clone();
+            pill.id(id)
+                .children(crate::dev_control::maybe_target(|| id))
+                .cursor_pointer()
+                .hover(|s| s.bg(style::hover()).text_color(style::text()))
+                .active(|s| s.bg(style::press()).text_color(style::text()))
+                .tooltip_beside(move |_, cx| {
+                    crate::tooltip::text(format!("{tip}. Click for the next one"), cx)
+                })
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_click(SidebarEvent::NextAttention(rank), window, cx)
+                })
+                .into_any_element()
         })
     };
     let needs = count(AttentionRank::NeedsYou, attention.needs_you);
     let done = count(AttentionRank::FinishedUnread, attention.unread);
     let dot =
         (needs.is_some() && done.is_some()).then(|| div().text_color(style::faint()).child("·"));
+    let row = div()
+        .relative()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(style::r(2.))
+        .h(style::r(22.))
+        .mt(style::r(-3.))
+        .mb(style::r(5.))
+        .mx(style::r(8.))
+        .pl(style::r(4.))
+        .pr(style::r(6.))
+        .ty(style::ty::CAPTION)
+        .text_color(style::muted());
+    if on_event.is_none() {
+        return Some(
+            row.children(needs)
+                .children(dot)
+                .children(done)
+                .into_any_element(),
+        );
+    }
     let group = SharedString::from("sidebar-attention");
     let key = crate::keymap::shortcut(Cmd::NextAttention, cx).map(|key| {
         Hover::revealed(
@@ -1451,30 +1514,20 @@ fn attention_line(
         )
     });
     Some(
-        div()
-            .id("sidebar-attention")
+        row.id("sidebar-attention")
             .group(group.clone())
-            .relative()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(style::r(2.))
-            .h(style::r(22.))
-            .mt(style::r(-3.))
-            .mb(style::r(5.))
-            .mx(style::r(8.))
-            .pl(style::r(4.))
-            .pr(style::r(6.))
-            .ty(style::ty::CAPTION)
-            .text_color(style::muted())
             .child(Hover::probe(group))
             .children(needs)
             .children(dot)
             .children(done)
             .child(div().flex_1())
-            .children(key),
+            .children(key)
+            .into_any_element(),
     )
 }
+
+/// The footer's height.
+pub const FOOTER: f32 = 45.;
 
 /// The sidebar's foot: History, which browses past sessions,
 /// beside it the archived sessions to restore, while there are any, and
@@ -1536,6 +1589,7 @@ fn footer(archived: &model::Archived, sort: SidebarSort, rest: Rest, on_event: &
         );
     div()
         .flex_none()
+        .h(style::r(FOOTER))
         .p(style::r(8.))
         .flex()
         .gap(style::r(6.))
@@ -1744,8 +1798,8 @@ pub fn item(
 }
 
 /// The row at the window's top: the traffic lights, the button that hides
-/// the sidebar, room for the profile switcher, the focus toggle and the
-/// `+`. Its empty space moves the window.
+/// the sidebar, the focus toggle and the `+`. Its empty space moves the
+/// window.
 fn top_row(top: &TopRow, focused: bool, rest: Rest, on_event: &OnEvent) -> Div {
     div()
         .relative()
@@ -1761,27 +1815,14 @@ fn top_row(top: &TopRow, focused: bool, rest: Rest, on_event: &OnEvent) -> Div {
                 .min_w_0()
                 .h_full()
                 .pl(top.controls.inset())
-                .pr(style::r(8.))
                 .flex()
                 .items_center()
-                .gap(style::r(8.))
                 .child({
                     let on_event = on_event.clone();
                     rest.control(titlebar::sidebar_button(false, move |window, cx| {
                         on_event(SidebarEvent::HideSidebar, window, cx)
                     }))
-                })
-                .children(top.profile.map(|state| {
-                    let on_event = on_event.clone();
-                    // Its label truncates in a narrow sidebar.
-                    rest.wrap(
-                        div()
-                            .min_w_0()
-                            .child(crate::switcher::button(state, move |window, cx| {
-                                on_event(SidebarEvent::ToggleProfileSwitcher, window, cx)
-                            })),
-                    )
-                })),
+                }),
         )
         .child(rest.control(focus_button(focused, on_event)))
         .child(rest.control(open_project_button(top.can_act, on_event)))

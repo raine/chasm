@@ -60,7 +60,8 @@ adapts `gpui-base`'s `scroll_bounce` and `overscroll` modules (Apache-2.0).
 
 The physics (`Physics`) is unchanged. `Bounce` adds `release`, which lets
 go of an edge a gesture caught before a scroller inside the list took the
-gesture over. `ListBounce` differs:
+gesture over, and `returning` and `speed`, with which `swipe.rs` moves a
+page sideways on the same physics. `ListBounce` differs:
 
 - Wheel notches and every scroll under Reduce Motion are left to the list,
   so a scroller inside a row still takes notches. aven scrolls them itself.

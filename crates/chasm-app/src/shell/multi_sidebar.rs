@@ -1056,15 +1056,15 @@ impl Render for MultiSidebar {
             controls: top_info.0,
             drag: &top_info.1,
             can_act: top_info.2,
-            profile: top_info.3.as_ref(),
         };
+        let list = list_wrap.into_any_element();
         let sidebar = sidebar::render_multi(
-            &attention,
             &archived,
             focused,
             &top,
-            list_wrap.into_any_element(),
+            sidebar::page(&attention, list, top_info.6, &on_global_event, cx),
             undo_el,
+            top_info.3.as_ref(),
             on_global_event,
             width,
             sort,

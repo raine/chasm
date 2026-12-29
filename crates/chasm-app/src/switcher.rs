@@ -1,18 +1,18 @@
-//! The profile switcher: the sidebar's profile button, and the menu under
-//! it that picks whose projects and sessions the window shows. Neither
-//! shows with fewer than two profiles.
+//! The profile switcher: the row of profiles near the sidebar's foot, and
+//! the menu over it that picks whose projects and sessions the window shows.
+//! Neither shows with fewer than two profiles.
 
 use chasm_protocol::{Availability, ProfileRow};
 use chasm_ui::float::Floats as _;
 use chasm_ui::tip::Beside as _;
 use gpui::{
     App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, Pixels, Rgba, SharedString, Stateful, Window, div, prelude::*, px,
+    MouseButton, Rems, Rgba, SharedString, Stateful, Window, div, prelude::*,
 };
 
 use crate::icons::{Icon, icon};
 use crate::paths::tilde;
-use crate::sidebar::SidebarModel;
+use crate::sidebar::{OnEvent, SidebarEvent, SidebarModel};
 use crate::style;
 use crate::style::Typed as _;
 use crate::titlebar;
@@ -35,6 +35,18 @@ pub struct Entry {
     pub live: usize,
     /// What its row's tooltip says.
     pub tip: String,
+}
+
+impl Entry {
+    /// How many of its agents wait on the user, or while none does, how
+    /// many there are.
+    fn count(&self) -> String {
+        match self.needs {
+            0 => format!("{} live", self.live),
+            1 => "1 needs you".to_owned(),
+            n => format!("{n} need you"),
+        }
+    }
 }
 
 /// The profiles of `all`, every profile's rows, as the switcher lists
@@ -137,8 +149,8 @@ pub struct Switcher {
     focus: FocusHandle,
     entries: Vec<Entry>,
     state: SwitcherState,
-    /// Its left edge: the profile button's.
-    left: Pixels,
+    /// How far its lower edge is from the window's.
+    bottom: Rems,
     /// The directory it chooses a profile for, `~` for the home
     /// directory, rather than the profile to show.
     asking: Option<String>,
@@ -154,7 +166,7 @@ impl Switcher {
         entries: Vec<Entry>,
         active: &str,
         asking: Option<&str>,
-        left: Pixels,
+        bottom: Rems,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -169,7 +181,7 @@ impl Switcher {
             focus,
             state,
             entries,
-            left,
+            bottom,
             asking: asking.map(tilde),
             machine: None,
         }
@@ -251,15 +263,11 @@ impl Switcher {
                 .gap(style::r(5.))
                 .text_color(style::wait())
                 .child(dot(style::wait(), 6.))
-                .child(SharedString::from(format!(
-                    "{} need{} you",
-                    entry.needs,
-                    if entry.needs == 1 { "s" } else { "" }
-                )))
+                .child(SharedString::from(entry.count()))
         } else {
             div()
                 .text_color(style::faint())
-                .child(SharedString::from(format!("{} live", entry.live)))
+                .child(SharedString::from(entry.count()))
         };
         let end = div()
             .flex_none()
@@ -338,8 +346,9 @@ impl Render for Switcher {
         let rows: Vec<_> = (self.entries.iter().enumerate())
             .map(|(at, e)| self.row(at, e, cx))
             .collect();
-        // Under the profile button, which the top row centres.
-        let top = px(titlebar::ROW_HEIGHT / 2.) + style::r(19.).to_pixels(window.rem_size());
+        // In a short window the rows scroll in what the rest leaves them.
+        let room = titlebar::content_bounds(window).size.height
+            - (self.bottom + style::r(8.)).to_pixels(window.rem_size());
         div()
             .id("profile-switcher-backdrop")
             .key_context(KEY_CONTEXT)
@@ -357,9 +366,10 @@ impl Render for Switcher {
                     .id("profile-switcher")
                     .occlude()
                     .absolute()
-                    .top(top)
-                    .left(self.left)
+                    .bottom(self.bottom)
+                    .left(style::space::S8)
                     .w(style::r(272.))
+                    .max_h(room)
                     .flex()
                     .flex_col()
                     .bg(style::panel2())
@@ -371,6 +381,7 @@ impl Render for Switcher {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(self.heading().map(|heading| {
                         div()
+                            .flex_none()
                             .px(style::r(13.))
                             .pt(style::r(9.))
                             .truncate()
@@ -384,6 +395,7 @@ impl Render for Switcher {
                             None => path.clone(),
                         };
                         div()
+                            .flex_none()
                             .px(style::r(13.))
                             .pt(style::r(10.))
                             .pb(style::r(4.))
@@ -420,6 +432,7 @@ impl Render for Switcher {
                     ))
                     .child(
                         div()
+                            .flex_none()
                             .px(style::r(13.))
                             .py(style::r(7.))
                             .border_t_1()
@@ -436,84 +449,95 @@ impl Render for Switcher {
     }
 }
 
-/// What the profile button shows.
+/// What the indicator shows: the profiles, one of them in view.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ButtonState {
-    pub label: String,
-    /// `#rrggbb`.
-    pub color: String,
-    /// The other profiles with agents waiting on the user, and how many.
-    pub away: Vec<(String, usize)>,
-    /// Whether its menu is open.
+pub struct IndicatorState {
+    pub entries: Vec<Entry>,
+    pub active: usize,
+    /// Whether the menu is open.
     pub open: bool,
+    /// The machine whose profiles they are, as "on two-a", if there are
+    /// several.
+    pub machine: Option<String>,
 }
 
-impl ButtonState {
-    /// The button over `all`'s profiles with `active`'s shown, if there
+impl IndicatorState {
+    /// The indicator of `all`'s profiles with `active`'s shown, if there
     /// are profiles to switch between.
     pub fn of(all: &SidebarModel, active: Option<&str>, open: bool) -> Option<Self> {
-        if !all.multi() {
-            return None;
-        }
-        let shown = all.profile(active?)?;
-        let away = (all.profiles.iter())
-            .filter(|p| p.id != shown.id)
-            .map(|p| (p.label.clone(), all.counts(&p.id).0))
-            .filter(|(_, needs)| *needs > 0)
-            .collect();
+        let active = active.filter(|_| all.multi())?;
         Some(Self {
-            label: shown.label.clone(),
-            color: shown.color.clone(),
-            away,
+            active: all.profiles.iter().position(|p| p.id == active)?,
+            entries: entries(all),
             open,
+            machine: None,
         })
     }
 
-    fn tip(&self) -> String {
-        let mut tip = "Switch profile".to_owned();
-        if !self.away.is_empty() {
-            let needs: usize = self.away.iter().map(|(_, n)| n).sum();
-            let labels: Vec<_> = self.away.iter().map(|(l, _)| l.as_str()).collect();
-            tip.push_str(&format!(
-                " · {needs} need{} you in {}",
-                if needs == 1 { "s" } else { "" },
-                labels.join(", ")
-            ));
+    /// What the tooltip of `entry` says: its name, its machine and how many
+    /// agents it has.
+    fn tip(&self, entry: &Entry) -> String {
+        match &self.machine {
+            Some(machine) => format!("{} {machine} · {}", entry.label, entry.count()),
+            None => format!("{} · {}", entry.label, entry.count()),
         }
-        tip
     }
 }
 
-/// The sidebar's profile button, which opens the switcher on `on_click`;
-/// an amber badge says another profile has an agent waiting.
-pub fn button(
-    state: &ButtonState,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let tip = SharedString::from(state.tip());
-    let open = state.open;
-    // gpui paints a div's border after its children, so the badge is a
-    // sibling of the bordered box rather than its child: drawn last, its
-    // ring cuts the border's corner instead of the border crossing it.
-    let frame = div()
-        .min_w_0()
-        .max_w_full()
-        .h(style::r(26.))
-        .pl(style::r(9.))
-        .pr(style::r(7.))
+/// The indicator's height.
+pub const INDICATOR: f32 = 30.;
+
+/// The sidebar's row of profiles: the name of the one shown, which opens
+/// the menu, and a dot for each other, which switches to it. An amber
+/// badge on a dot says an agent waits there.
+pub fn indicator(state: &IndicatorState, on_event: &OnEvent) -> Div {
+    div()
+        .w_full()
+        .h(style::r(INDICATOR))
+        .px(style::r(8.))
+        .overflow_hidden()
         .flex()
         .items_center()
+        .justify_center()
+        .children((state.entries.iter().enumerate()).map(|(at, entry)| {
+            let tip = state.tip(entry);
+            match at == state.active {
+                true => shown_profile(entry, tip, state.open, on_event.clone()),
+                false => other_profile(entry, tip, on_event.clone()),
+            }
+        }))
+}
+
+fn shown_profile(entry: &Entry, tip: String, open: bool, on_event: OnEvent) -> Stateful<Div> {
+    let tip = format!("{tip}. Click to switch");
+    div()
+        .id("profile-shown")
+        .debug_selector(|| "profile-shown".to_owned())
+        .children(crate::dev_control::maybe_target(|| "profile-shown"))
+        .relative()
+        // Its name gives way before the dots do.
+        .flex_shrink(100.)
+        .min_w(style::r(56.))
+        .h(style::r(22.))
+        .px(style::r(7.))
+        .flex()
+        .items_center()
+        .justify_center()
         .gap(style::r(7.))
-        .border_1()
         .rounded(style::radius::R6)
-        .when(open, |d| d.bg(style::sel()).border_color(style::edge()))
+        .cursor_pointer()
+        .when(open, |d| d.bg(style::sel()))
         .when(!open, |d| {
-            d.border_color(style::border())
-                .group_hover("profile-button", |s| {
-                    s.bg(style::hover()).border_color(style::edge())
-                })
+            d.hover(|s| s.bg(style::hover()))
+                .active(|s| s.bg(style::press()))
         })
-        .child(dot(color(&state.color), 7.))
+        .tooltip_beside(move |_, cx| {
+            crate::tooltip::command(tip.clone(), crate::prefix::Cmd::SwitchProfile, cx)
+        })
+        .on_click(move |_: &ClickEvent, window, cx| {
+            on_event(SidebarEvent::ToggleProfileSwitcher, window, cx)
+        })
+        .child(dot(color(&entry.color), 7.))
         .child(
             div()
                 .min_w_0()
@@ -521,54 +545,58 @@ pub fn button(
                 .ty(style::ty::LABEL)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(style::text())
-                .child(SharedString::from(state.label.clone())),
+                .child(SharedString::from(entry.label.clone())),
         )
-        .child(
-            icon(Icon::ChevronDown, style::icon::I10)
-                .flex_none()
-                .text_color(if open { style::muted() } else { style::faint() })
-                .when(!open, |i| {
-                    i.group_hover("profile-button", |s| s.text_color(style::muted()))
-                }),
-        );
+}
+
+fn other_profile(entry: &Entry, tip: String, on_event: OnEvent) -> Stateful<Div> {
+    let id = SharedString::from(format!("profile-dot-{}", entry.id));
+    let selector = id.clone();
+    let profile = entry.id.clone();
+    let own = color(&entry.color);
+    // A 5px dot on an 8px disc of the button's colour, which cuts it out of
+    // the profile's own.
+    let badge = (entry.needs > 0).then(|| {
+        div()
+            .id("badge")
+            .absolute()
+            .top(style::r(-4.5))
+            .right(style::r(-4.5))
+            .size(style::r(8.))
+            .rounded_full()
+            .bg(style::panel())
+            .group_hover(id.clone(), |s| s.bg(style::hover()))
+            .group_active(id.clone(), |s| s.bg(style::press()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(dot(style::wait(), 5.))
+    });
     div()
-        .id("profile-button")
-        .debug_selector(|| "profile-button".to_owned())
-        .group("profile-button")
-        .relative()
-        .flex_none()
-        .min_w_0()
-        .max_w(style::r(150.))
+        .id(id.clone())
+        .debug_selector(move || selector.to_string())
+        .children(crate::dev_control::maybe_target(|| id.clone()))
+        .group(id.clone())
+        .w(style::r(22.))
+        .min_w(style::r(12.))
+        .h(style::r(22.))
         .flex()
+        .items_center()
+        .justify_center()
+        .rounded(style::radius::R6)
         .cursor_pointer()
-        .tooltip_beside(move |_, cx| {
-            crate::tooltip::command(tip.clone(), crate::prefix::Cmd::SwitchProfile, cx)
+        .hover(|s| s.bg(style::hover()))
+        .active(|s| s.bg(style::press()))
+        .tooltip_beside(move |_, cx| crate::tooltip::text(tip.clone(), cx))
+        .on_click(move |_: &ClickEvent, window, cx| {
+            on_event(SidebarEvent::SwitchProfile(profile.clone()), window, cx)
         })
-        .map(crate::titlebar::in_drag_area)
-        // A press here isn't a move of the window, nor a right click on
-        // the top row that opens the desktop's window menu.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_: &ClickEvent, window, cx| on_click(window, cx))
-        .child(frame)
-        .when(!state.away.is_empty(), |d| {
-            d.child(
-                // An 8px dot on a 12px disc of the sidebar's colour, so
-                // the disc's antialiased edge blends into the sidebar,
-                // its centre on the frame's border at the corner.
-                div()
-                    .absolute()
-                    .top(style::r(-5.))
-                    .right(style::r(-5.))
-                    .size(style::r(12.))
-                    .rounded_full()
-                    .bg(style::panel())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().size(style::r(8.)).rounded_full().bg(style::wait())),
-            )
-        })
+        .child(
+            dot(style::alpha(own, 0.5), 7.)
+                .relative()
+                .group_hover(id, move |s| s.bg(own))
+                .children(badge),
+        )
 }
 
 /// The dot and label of `profile`, for a row of a profile other than
@@ -658,45 +686,4 @@ fn color(hex: &str) -> Rgba {
         .filter(|h| h.len() == 6)
         .and_then(|h| u32::from_str_radix(h, 16).ok())
         .map_or_else(style::accent, gpui::rgb)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Top(std::rc::Rc<std::cell::Cell<bool>>);
-
-    impl Render for Top {
-        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            let state = ButtonState {
-                label: "WORK".into(),
-                color: "#7aa2f7".into(),
-                away: Vec::new(),
-                open: false,
-            };
-            let reached = self.0.clone();
-            div()
-                .size_full()
-                .flex()
-                .items_start()
-                // As the top row's drag area opens the window menu.
-                .on_mouse_down(MouseButton::Right, move |_, _, _| reached.set(true))
-                .child(button(&state, |_, _| {}))
-        }
-    }
-
-    #[gpui::test]
-    fn a_right_press_on_the_button_stays_with_it(cx: &mut gpui::TestAppContext) {
-        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
-        let (_, mut cx) = cx.add_window_view({
-            let reached = reached.clone();
-            |_, _| Top(reached)
-        });
-        let cx = &mut cx;
-        cx.run_until_parked_with_frame();
-        let at = cx.debug_bounds("profile-button").unwrap().center();
-        cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
-        cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
-        assert!(!reached.get());
-    }
 }

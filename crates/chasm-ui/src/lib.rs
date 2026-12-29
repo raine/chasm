@@ -24,6 +24,7 @@ pub mod scroll_edges;
 pub mod selectable;
 pub mod sound;
 pub mod spin;
+pub mod swipe;
 #[cfg_attr(not(target_os = "macos"), path = "system_other.rs")]
 pub mod system;
 pub mod theme;

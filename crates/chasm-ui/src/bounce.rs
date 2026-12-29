@@ -24,7 +24,7 @@ const OMEGA: f32 = 12.5;
 
 /// A pause without packets that ends a gesture. Momentum arrives once per
 /// frame with no phase of its own, so a pause marks the end of its stream.
-const GESTURE_GAP: Duration = Duration::from_millis(250);
+pub(crate) const GESTURE_GAP: Duration = Duration::from_millis(250);
 
 /// The fraction of the content's speed the edge carries when the content runs
 /// into it or a finger lets go of it.
@@ -160,7 +160,7 @@ impl Physics {
     }
 }
 
-/// Displacement of a list past its ends, driven by wheel packets.
+/// Displacement of a list past its ends, or of a page on its way to its place.
 #[derive(Default)]
 pub struct Bounce {
     physics: Physics,
@@ -195,6 +195,17 @@ impl Bounce {
         self.bounds
     }
 
+    /// Content let go of `from` past its end at `now`, on its way back.
+    pub(crate) fn returning(from: f32, now: Instant) -> Self {
+        let mut bounce = Self {
+            sampled_at: Some(now),
+            ..Self::default()
+        };
+        bounce.physics.position = from;
+        bounce.physics.let_go(0.);
+        bounce
+    }
+
     fn start_gesture(&mut self) {
         self.spent = false;
         self.velocity = 0.;
@@ -227,10 +238,19 @@ impl Bounce {
         self.moved_at = Some(now);
     }
 
+    /// How fast the stream moves, in pixels per second: not at all once the
+    /// finger has stopped.
+    pub(crate) fn speed(&self, now: Instant) -> f32 {
+        let moving = self
+            .moved_at
+            .is_some_and(|at| now.saturating_duration_since(at) < STILL);
+        if moving { self.velocity } else { 0. }
+    }
+
     /// Handles one vertical packet of `dy` over a viewport `extent` tall.
     /// `scroll` moves the content and returns how much of `dy` it used.
     /// Returns whether the stretch changed.
-    fn packet(
+    pub(crate) fn packet(
         &mut self,
         dy: f32,
         phase: TouchPhase,
@@ -285,12 +305,9 @@ impl Bounce {
                 }
             }
             if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-                let moving = self
-                    .moved_at
-                    .is_some_and(|at| now.saturating_duration_since(at) < STILL);
                 // Only an edge held past its end carries the finger's speed.
-                let velocity = if moving && self.offset() != 0. {
-                    self.velocity
+                let velocity = if self.offset() != 0. {
+                    self.speed(now)
                 } else {
                     0.
                 };
@@ -323,7 +340,7 @@ impl Bounce {
     }
 
     /// Advances the return to `now`. Returns whether it is still moving.
-    fn step(&mut self, now: Instant) -> bool {
+    pub(crate) fn step(&mut self, now: Instant) -> bool {
         let elapsed = self
             .sampled_at
             .replace(now)

@@ -131,7 +131,7 @@ impl Controls {
     pub fn inset(self) -> Pixels {
         match self {
             Self::None | Self::Caption { .. } => px(13.),
-            // AppKit's three buttons end at 73pt, then 16pt to the profile.
+            // AppKit's three buttons end at 73pt, then 16pt to the sidebar button.
             Self::TrafficLights => px(89.),
             Self::Client { .. } => match self.side(Side::Left).len() {
                 0 => px(13.),
