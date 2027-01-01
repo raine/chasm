@@ -92,12 +92,7 @@ jobs:
   desktop:
     name: Desktop app
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-    # A release waits for this job, and GitHub often has no Mac to spare.
-    runs-on: ${{ startsWith(github.ref_name, 'release-v') && 'getmac' || 'macos-latest' }}
-    env:
-      # GetMac's virtual machines list a hardware video encoder but can't open
-      # it, which these tests need.
-      TESTS: ${{ startsWith(github.ref_name, 'release-v') && 'not (package(chasm-device-capture) & test(/^playback::tests::/))' || 'all()' }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
       - name: Install the toolchain from rust-toolchain.toml
@@ -117,7 +112,7 @@ jobs:
         run: scripts/with-gpui-packages scripts/nextest --target-dir target/test --all-targets --locked --no-fail-fast --status-level fail
       - name: Test the default members
         if: ${{ !cancelled() }}
-        run: scripts/nextest --target-dir target/test --all-targets --locked --no-fail-fast --status-level fail -E "$TESTS"
+        run: scripts/nextest --target-dir target/test --all-targets --locked --no-fail-fast --status-level fail
       - name: Show flaky tests
         if: ${{ !cancelled() }}
         continue-on-error: true

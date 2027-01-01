@@ -284,13 +284,6 @@ then there is no verdict.
   global Git config can hide files and set an identity CI lacks, so these
   checks run with `GIT_CONFIG_GLOBAL=/dev/null`.
 
-On a `release-v*` branch the desktop app's job runs on GetMac, a paid service
-with 100 free minutes a month, of which a run takes about 20. Once they are
-used up the job waits in the queue, and the Mac's equivalent stands in as
-above. GetMac's machines can't open a video encoder, so the job leaves out
-`playback::tests` of `chasm-device-capture`; the nightly run on `main` and the
-Mac's equivalent have them.
-
 Starting a local check doesn't mean its result counts. A local pass of the
 same commands on the same commit stands in only for a hosted job that never
 ran: GitHub cancelled it for want of a runner, or it has waited in the queue
