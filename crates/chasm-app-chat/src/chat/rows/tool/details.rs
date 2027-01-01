@@ -139,7 +139,7 @@ impl ChatView {
         match state {
             _ if !output => {}
             _ if !text.is_empty() => {
-                let color = if state == ToolState::Failed {
+                let color = if state.tint_output_as_error(edit.tool) {
                     style::fail()
                 } else {
                     style::muted()

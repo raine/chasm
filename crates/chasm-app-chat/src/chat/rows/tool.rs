@@ -488,6 +488,12 @@ pub(in crate::chat) enum ToolState {
 }
 
 impl ToolState {
+    /// A command's exit status belongs in the header. Its output can mix
+    /// ordinary stdout with diagnostics, even when the command fails.
+    pub(in crate::chat) fn tint_output_as_error(self, tool: ToolKind) -> bool {
+        self == Self::Failed && tool != ToolKind::Bash
+    }
+
     /// The glyph of a call that didn't end well.
     pub(in crate::chat) fn outcome(self) -> Option<AnyElement> {
         let (glyph, size, tone) = match self {

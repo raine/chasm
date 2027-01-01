@@ -639,7 +639,6 @@ impl ChatView {
         self.sync_output(&shown, window, cx);
         let item = self.output_view.as_ref()?.item.clone();
         let running = shown.state == ToolState::Running;
-        let failed = shown.state == ToolState::Failed;
 
         // Its status glyph, as the card's.
         let outcome = shown.state.outcome();
@@ -768,7 +767,11 @@ impl ChatView {
         // A whole output's lines are numbered. A read's carry the file's
         // own numbers, and a running call's are only its latest.
         let numbered = !running && shown.tool != ToolKind::Read;
-        let color = if failed { style::fail() } else { style::soft() };
+        let color = if shown.state.tint_output_as_error(shown.tool) {
+            style::fail()
+        } else {
+            style::soft()
+        };
         // The text's area holds the view's focus, lines or none.
         let body = if view.lines.is_empty() {
             div()

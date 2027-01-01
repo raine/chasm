@@ -1,5 +1,15 @@
 use super::*;
 
+#[test]
+fn command_output_stays_neutral_on_failure() {
+    use crate::chat::rows::ToolState;
+    use chasm_model::ToolKind;
+
+    assert!(!ToolState::Failed.tint_output_as_error(ToolKind::Bash));
+    assert!(ToolState::Failed.tint_output_as_error(ToolKind::Read));
+    assert!(!ToolState::Done.tint_output_as_error(ToolKind::Read));
+}
+
 /// All of a long command can be read in its card's well, while it runs and
 /// after, by wheel notches and by a trackpad's gesture, wherever in the
 /// well the pointer is; past its end a new gesture moves the transcript.
