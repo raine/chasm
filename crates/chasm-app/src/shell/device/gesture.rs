@@ -135,6 +135,12 @@ pub(super) struct Gestures {
     down: [Option<Point>; 2],
     /// Fingers rest on the trackpad.
     scrolling: bool,
+    /// The current trackpad scroll started without control and stays ignored
+    /// until it ends.
+    ignored_scroll: bool,
+    /// The current pinch started without control and stays ignored until it
+    /// ends.
+    ignored_pinch: bool,
     /// Until when what comes is momentum.
     coasting: Option<Instant>,
     out: Vec<InputEvent>,
@@ -146,6 +152,8 @@ impl Default for Gestures {
             gesture: Gesture::None,
             down: [None; 2],
             scrolling: false,
+            ignored_scroll: false,
+            ignored_pinch: false,
             coasting: None,
             out: Vec::new(),
         }
@@ -191,6 +199,10 @@ impl Gestures {
     }
 
     /// Moves what is under `at` by `delta`. `notched` is a wheel's.
+    /// When `allowed` is false, no new scroll is started (and any scroll
+    /// under way stays ignored until it and its momentum finish), but the
+    /// end of a scroll that did start still lifts its finger.
+    #[allow(clippy::too_many_arguments)]
     pub fn scroll(
         &mut self,
         at: Point,
@@ -199,12 +211,20 @@ impl Gestures {
         notched: bool,
         now: Instant,
         shape: Shape,
+        allowed: bool,
     ) {
         if self.pressed() {
             return;
         }
         match phase {
             Phase::Started => {
+                self.scrolling = true;
+                self.coasting = None;
+                if !allowed {
+                    self.ignored_scroll = true;
+                    return;
+                }
+                self.ignored_scroll = false;
                 match &mut self.gesture {
                     // Lifted now it would tap. It goes on with this scroll.
                     Gesture::Scroll { stroke, .. } if stroke.is_new() => {
@@ -213,15 +233,27 @@ impl Gestures {
                     }
                     _ => self.lift(),
                 }
-                self.scrolling = true;
-                self.coasting = None;
             }
             Phase::Ended => {
+                let was_ignored = self.ignored_scroll;
                 self.scrolling = false;
+                self.ignored_scroll = false;
                 self.coasting = Some(now + COAST);
-                return self.end_scroll(now);
+                if was_ignored {
+                    return;
+                }
+                if allowed {
+                    return self.end_scroll(now);
+                }
+                if matches!(self.gesture, Gesture::Scroll { .. }) {
+                    self.lift();
+                }
+                return;
             }
             Phase::Moved => {}
+        }
+        if self.ignored_scroll {
+            return;
         }
         if delta == Point::default() || !delta.is_finite() {
             return;
@@ -233,6 +265,16 @@ impl Gestures {
                 return;
             }
             self.coasting = None;
+        }
+        if !allowed {
+            // Any scroll or momentum seen without control stays ignored if
+            // control is gained before it finishes.
+            if self.scrolling {
+                self.ignored_scroll = true;
+            } else if !notched {
+                self.coasting = Some(now + COAST);
+            }
+            return;
         }
         let (at, mut stroke) = match self.gesture {
             Gesture::Scroll { at, stroke } if stroke.wheel == wheel => (at, stroke),
@@ -369,15 +411,35 @@ impl Gestures {
     }
 
     /// Spreads two fingers around `at` by `delta` of how far apart they are.
-    pub fn pinch(&mut self, at: Point, delta: f32, phase: Phase, shape: Shape) {
+    /// When `allowed` is false, no new pinch is started, but the end of a
+    /// pinch that did start still lifts its fingers.
+    pub fn pinch(&mut self, at: Point, delta: f32, phase: Phase, shape: Shape, allowed: bool) {
         if self.pressed() || !delta.is_finite() {
             return;
         }
-        if phase == Phase::Ended {
-            if matches!(self.gesture, Gesture::Pinch { .. }) {
-                self.lift();
+        match phase {
+            Phase::Started => {
+                self.ignored_pinch = !allowed;
+                if !allowed {
+                    return;
+                }
             }
-            return;
+            Phase::Ended => {
+                self.ignored_pinch = false;
+                if matches!(self.gesture, Gesture::Pinch { .. }) {
+                    self.lift();
+                }
+                return;
+            }
+            Phase::Moved => {
+                if self.ignored_pinch {
+                    return;
+                }
+                if !allowed {
+                    self.ignored_pinch = true;
+                    return;
+                }
+            }
         }
         let start = shape.short() * PINCH_START;
         // Room for the fingers beside each other, as far as they go.
@@ -424,6 +486,18 @@ impl Gestures {
         }
         self.gesture = Gesture::None;
         self.scrolling = false;
+    }
+
+    /// Drops any active gesture whose fingers the shim has already lifted,
+    /// while keeping trackpad scroll/momentum state so an ongoing swipe or
+    /// its momentum cannot start a new scroll if control returns.
+    pub fn drop_active(&mut self) {
+        self.gesture = Gesture::None;
+        self.down = [None; 2];
+        self.out.clear();
+        if self.scrolling {
+            self.ignored_scroll = true;
+        }
     }
 
     /// Forgets the fingers, on a device that has none of them any more.
@@ -566,7 +640,7 @@ mod tests {
         for ms in 0..5000 {
             let now = start + Duration::from_millis(ms);
             for (_, phase, dy) in told.iter().filter(|(at, ..)| *at == ms) {
-                g.scroll(at(200., y), at(0., *dy), *phase, false, now, PHONE);
+                g.scroll(at(200., y), at(0., *dy), *phase, false, now, PHONE, true);
                 due = Some(now);
             }
             if due.is_some_and(|due| due <= now) {
@@ -684,7 +758,15 @@ mod tests {
     }
 
     fn notch(g: &mut Gestures, y: f32, delta: f32, now: Instant) {
-        g.scroll(at(200., y), at(0., delta), Phase::Moved, true, now, PHONE);
+        g.scroll(
+            at(200., y),
+            at(0., delta),
+            Phase::Moved,
+            true,
+            now,
+            PHONE,
+            true,
+        );
     }
 
     #[test]
@@ -726,12 +808,12 @@ mod tests {
     fn a_pinch_goes_on_past_the_room_there_is() {
         for delta in [0.1, -0.1] {
             let mut g = Gestures::default();
-            g.pinch(at(20., 20.), 0., Phase::Started, PHONE);
+            g.pinch(at(20., 20.), 0., Phase::Started, PHONE, true);
             assert_eq!(g.take(), []);
             for _ in 0..60 {
-                g.pinch(at(20., 20.), delta, Phase::Moved, PHONE);
+                g.pinch(at(20., 20.), delta, Phase::Moved, PHONE, true);
             }
-            g.pinch(at(20., 20.), 0., Phase::Ended, PHONE);
+            g.pinch(at(20., 20.), 0., Phase::Ended, PHONE, true);
             let events = taken(&mut g);
             well_formed(&events);
             assert!(events.iter().filter(|e| e.1 == Down).count() > 2);
@@ -749,15 +831,256 @@ mod tests {
             false,
             now,
             PHONE,
+            true,
         );
-        g.scroll(at(200., 400.), at(0., 9.), Phase::Moved, false, now, PHONE);
-        g.pinch(at(200., 400.), 0.1, Phase::Started, PHONE);
+        g.scroll(
+            at(200., 400.),
+            at(0., 9.),
+            Phase::Moved,
+            false,
+            now,
+            PHONE,
+            true,
+        );
+        g.pinch(at(200., 400.), 0.1, Phase::Started, PHONE, true);
         g.press(at(50., 50.), false, PHONE);
-        g.scroll(at(200., 400.), at(0., 9.), Phase::Moved, false, now, PHONE);
-        g.pinch(at(200., 400.), 0.1, Phase::Moved, PHONE);
+        g.scroll(
+            at(200., 400.),
+            at(0., 9.),
+            Phase::Moved,
+            false,
+            now,
+            PHONE,
+            true,
+        );
+        g.pinch(at(200., 400.), 0.1, Phase::Moved, PHONE, true);
         g.cancel();
         let events = taken(&mut g);
         well_formed(&events);
         assert_eq!(events.last(), Some(&(0, Cancel, 50., 50.)));
+    }
+
+    #[test]
+    fn scroll_and_pinch_do_nothing_without_control() {
+        let mut g = Gestures::default();
+        let now = Instant::now();
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Started,
+            false,
+            now,
+            PHONE,
+            false,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., -30.),
+            Phase::Moved,
+            false,
+            now + Duration::from_millis(8),
+            PHONE,
+            false,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Ended,
+            false,
+            now + Duration::from_millis(16),
+            PHONE,
+            false,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., -32.),
+            Phase::Moved,
+            true,
+            now + Duration::from_millis(32),
+            PHONE,
+            false,
+        );
+        g.pinch(at(200., 400.), 0., Phase::Started, PHONE, false);
+        g.pinch(at(200., 400.), 0.2, Phase::Moved, PHONE, false);
+        g.pinch(at(200., 400.), 0., Phase::Ended, PHONE, false);
+        assert_eq!(g.take(), []);
+        assert_eq!(g.tick(now + Duration::from_millis(64), PHONE), None);
+    }
+
+    #[test]
+    fn scroll_or_pinch_under_way_and_momentum_stay_ignored_when_control_is_gained() {
+        let mut g = Gestures::default();
+        let start = Instant::now();
+        // Trackpad swipe begins without control.
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Started,
+            false,
+            start,
+            PHONE,
+            false,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., -20.),
+            Phase::Moved,
+            false,
+            start + Duration::from_millis(8),
+            PHONE,
+            false,
+        );
+        // Control is gained mid-swipe: remaining moves and momentum still do nothing.
+        g.scroll(
+            at(200., 400.),
+            at(0., -20.),
+            Phase::Moved,
+            false,
+            start + Duration::from_millis(16),
+            PHONE,
+            true,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Ended,
+            false,
+            start + Duration::from_millis(24),
+            PHONE,
+            true,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., -20.),
+            Phase::Moved,
+            false,
+            start + Duration::from_millis(40),
+            PHONE,
+            true,
+        );
+        assert_eq!(g.take(), []);
+
+        // A new scroll after control is gained works immediately.
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Started,
+            false,
+            start + Duration::from_millis(50),
+            PHONE,
+            true,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., -20.),
+            Phase::Moved,
+            false,
+            start + Duration::from_millis(58),
+            PHONE,
+            true,
+        );
+        assert!(!g.take().is_empty());
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Ended,
+            false,
+            start + Duration::from_millis(66),
+            PHONE,
+            true,
+        );
+        g.lift();
+        let _ = g.take();
+
+        // Momentum seen without `Started` (e.g. cursor moved onto screen) stays ignored
+        // after control is gained, while a notched wheel still works right away.
+        let mut g = Gestures::default();
+        let t = start + Duration::from_secs(1);
+        g.scroll(
+            at(200., 400.),
+            at(0., -20.),
+            Phase::Moved,
+            false,
+            t,
+            PHONE,
+            false,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., -20.),
+            Phase::Moved,
+            false,
+            t + Duration::from_millis(16),
+            PHONE,
+            true,
+        );
+        assert_eq!(g.take(), []);
+        g.scroll(
+            at(200., 400.),
+            at(0., -32.),
+            Phase::Moved,
+            true,
+            t + Duration::from_millis(20),
+            PHONE,
+            true,
+        );
+        assert!(!g.take().is_empty());
+        g.lift();
+        let _ = g.take();
+
+        // Pinch started without control stays ignored if control is gained mid-pinch.
+        g.pinch(at(200., 400.), 0., Phase::Started, PHONE, false);
+        g.pinch(at(200., 400.), 0.2, Phase::Moved, PHONE, true);
+        g.pinch(at(200., 400.), 0., Phase::Ended, PHONE, true);
+        assert_eq!(g.take(), []);
+    }
+
+    #[test]
+    fn end_of_started_scroll_or_pinch_still_lifts_without_control() {
+        let mut g = Gestures::default();
+        let now = Instant::now();
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Started,
+            false,
+            now,
+            PHONE,
+            true,
+        );
+        g.scroll(
+            at(200., 400.),
+            at(0., -20.),
+            Phase::Moved,
+            false,
+            now + Duration::from_millis(8),
+            PHONE,
+            true,
+        );
+        let down = taken(&mut g);
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].1, Down);
+        // Control is gone when Ended arrives: the finger must still lift.
+        g.scroll(
+            at(200., 400.),
+            at(0., 0.),
+            Phase::Ended,
+            false,
+            now + Duration::from_millis(16),
+            PHONE,
+            false,
+        );
+        let up = taken(&mut g);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].1, Up);
+
+        // Same for pinch.
+        g.pinch(at(200., 400.), 0., Phase::Started, PHONE, true);
+        g.pinch(at(200., 400.), 0.2, Phase::Moved, PHONE, true);
+        let _ = g.take();
+        g.pinch(at(200., 400.), 0., Phase::Ended, PHONE, false);
+        let up = taken(&mut g);
+        assert_eq!(up.len(), 2);
+        assert!(up.iter().all(|(_, phase, ..)| *phase == Up));
     }
 }

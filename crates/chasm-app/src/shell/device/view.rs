@@ -266,6 +266,7 @@ impl DevicePane {
             && self.touch_works(cx)
         {
             self.gestures.press(at, event.modifiers.alt, placed.shape);
+            self.claim_control();
             self.send_gestures();
         }
     }
@@ -290,7 +291,6 @@ impl DevicePane {
         if phase != gesture::Phase::Ended && !placed.body().contains(&event.position) {
             return;
         }
-        cx.stop_propagation();
         let (delta, notched) = match event.delta {
             ScrollDelta::Pixels(d) => (
                 DevicePoint::new(f32::from(d.x) / placed.scale, f32::from(d.y) / placed.scale),
@@ -300,26 +300,46 @@ impl DevicePane {
                 (DevicePoint::new(d.x * NOTCH, d.y * NOTCH), true)
             }
         };
-        if delta != DevicePoint::default() && !self.touch_works(cx) {
-            return;
+        let allowed = self.has_control();
+        if allowed {
+            cx.stop_propagation();
+            if phase != gesture::Phase::Ended
+                && delta != DevicePoint::default()
+                && !self.touch_works(cx)
+            {
+                return;
+            }
         }
         let at = placed.to_device(event.position);
-        self.gestures
-            .scroll(at, delta, phase, notched, Instant::now(), placed.shape);
+        self.gestures.scroll(
+            at,
+            delta,
+            phase,
+            notched,
+            Instant::now(),
+            placed.shape,
+            allowed,
+        );
         self.send_gestures();
-        self.drive_wheel(cx);
+        if allowed {
+            self.drive_wheel(cx);
+        }
     }
 
     fn pinched(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
         let phase = event.phase.into();
         let placed = self.placed.get().filter(|_| self.phase().is_live());
         let Some(placed) = placed else { return };
-        cx.stop_propagation();
-        if event.delta != 0. && !self.touch_works(cx) {
-            return;
+        let allowed = self.has_control();
+        if allowed {
+            cx.stop_propagation();
+            if phase != gesture::Phase::Ended && event.delta != 0. && !self.touch_works(cx) {
+                return;
+            }
         }
         let at = placed.to_device(event.position);
-        self.gestures.pinch(at, event.delta, phase, placed.shape);
+        self.gestures
+            .pinch(at, event.delta, phase, placed.shape, allowed);
         self.send_gestures();
     }
 
@@ -1510,12 +1530,12 @@ impl DevicePane {
         cx: &Context<Self>,
         run: fn(&mut Self, &mut Context<Self>),
     ) -> impl Fn(&A, &mut Window, &mut gpui::App) + 'static {
-        cx.listener(
-            move |this, _: &A, window, cx| match this.focus.is_focused(window) {
+        cx.listener(move |this, _: &A, window, cx| {
+            match this.focus.is_focused(window) && this.has_control() {
                 true => run(this, cx),
                 false => cx.propagate(),
-            },
-        )
+            }
+        })
     }
 }
 

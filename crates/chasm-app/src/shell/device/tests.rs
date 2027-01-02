@@ -341,12 +341,9 @@ fn what_is_copied_on_the_device_is_on_the_mac_s_clipboard(cx: &mut TestAppContex
         ..Script::default()
     };
     let shim = Shim::serve_script(false, "Fake 1", [400., 800., 2.], script);
-    let (pane, mut cx) = mount(&shim.paths, cx);
+    let (pane, mut cx) = controlled(&shim, cx);
     let cx = &mut cx;
-    go_live(&pane, cx);
-    cx.update(|window, cx| {
-        let focus = pane.read(cx).focus.clone();
-        window.focus(&focus, cx);
+    cx.update(|_, cx| {
         cx.write_clipboard(
             gpui::ClipboardKind::Standard,
             ClipboardItem::new_string("the Mac's".into()),
@@ -356,8 +353,9 @@ fn what_is_copied_on_the_device_is_on_the_mac_s_clipboard(cx: &mut TestAppContex
         cx.read(|cx| cx.read_clipboard(gpui::ClipboardKind::Standard))
             .and_then(|i| i.text())
     };
+    let before = shim.input().len();
     cx.simulate_keystrokes("right");
-    wait("a key", cx, |_| !shim.input().is_empty());
+    wait("a key", cx, |_| shim.input().len() > before);
     cx.run_until_parked_with_frame();
     assert_eq!(has(cx).as_deref(), Some("the Mac's"));
     for (keys, text) in [("cmd-c", "copied"), ("cmd-x", "cut")] {
@@ -370,14 +368,8 @@ fn what_is_copied_on_the_device_is_on_the_mac_s_clipboard(cx: &mut TestAppContex
 #[gpui::test]
 fn a_held_key_is_let_go_of_as_command_goes_down(cx: &mut TestAppContext) {
     let shim = Shim::start();
-    let (pane, mut cx) = mount(&shim.paths, cx);
+    let (_pane, mut cx) = controlled(&shim, cx);
     let cx = &mut cx;
-    go_live(&pane, cx);
-    cx.update(|window, cx| {
-        let focus = pane.read(cx).focus.clone();
-        window.focus(&focus, cx);
-    });
-    cx.run_until_parked_with_frame();
     // macOS tells nothing of the key coming up before ⌘ does.
     cx.simulate_event(KeyDownEvent {
         keystroke: gpui::Keystroke::parse("backspace").unwrap(),
@@ -386,24 +378,24 @@ fn a_held_key_is_let_go_of_as_command_goes_down(cx: &mut TestAppContext) {
     });
     cx.simulate_modifiers_change(Modifiers::command());
     cx.simulate_modifiers_change(Modifiers::none());
-    wait("keys", cx, |_| shim.input().len() == 2);
+    let keys = || {
+        shim.input()
+            .into_iter()
+            .filter_map(|(_, event)| matches!(event, InputEvent::Key { .. }).then_some(event))
+            .collect::<Vec<_>>()
+    };
+    wait("keys", cx, |_| keys().len() == 2);
     let backspace = |phase| InputEvent::Key { usage: 0x2a, phase };
-    let events = shim.input().into_iter().map(|(_, event)| event);
     let expected = [Press::Down, Press::Up].map(backspace);
-    assert!(events.eq(expected));
+    assert!(keys().into_iter().eq(expected));
 }
 
 #[gpui::test]
 fn composed_text_waits_until_it_is_done(cx: &mut TestAppContext) {
     let shim = Shim::start();
-    let (pane, mut cx) = mount(&shim.paths, cx);
+    let (pane, mut cx) = controlled(&shim, cx);
     let cx = &mut cx;
-    go_live(&pane, cx);
-    cx.update(|window, cx| {
-        let focus = pane.read(cx).focus.clone();
-        window.focus(&focus, cx);
-    });
-    cx.run_until_parked_with_frame();
+    let before = shim.input().len();
     let mut input = text::DeviceInput {
         pane: pane.downgrade(),
         at: Default::default(),
@@ -413,10 +405,14 @@ fn composed_text_waits_until_it_is_done(cx: &mut TestAppContext) {
     // The input method has the keys meanwhile.
     cx.simulate_keystrokes("backspace");
     assert!(pane.read_with(cx, |p, _| p.preedit.is_some()));
-    assert_eq!(shim.input(), []);
+    assert_eq!(shim.input().len(), before);
     cx.update(|w, cx| input.replace_text_in_range(None, "é", w, cx));
     assert!(pane.read_with(cx, |p, _| p.preedit.is_none()));
-    wait("text", cx, |cx| control(&pane, cx) == Some(Actor::User));
+    wait("text", cx, |_| {
+        shim.input()
+            .iter()
+            .any(|(_, e)| matches!(e, InputEvent::Text { text } if text.0 == "é"))
+    });
 }
 
 #[gpui::test]
@@ -982,11 +978,9 @@ fn android_edit_shortcuts_send_ctrl_and_sync_clipboard(cx: &mut TestAppContext) 
         cx.notify();
     });
     go_live(&pane, cx);
-    cx.update(|window, cx| {
-        let focus = pane.read(cx).focus.clone();
-        window.focus(&focus, cx);
-    });
-    cx.run_until_parked_with_frame();
+    let screen = pane.read_with(cx, |p, _| p.placed.get().unwrap().screen);
+    cx.simulate_click(screen.center(), Modifiers::none());
+    wait("control", cx, |cx| control(&pane, cx) == Some(Actor::User));
 
     let has = |cx: &mut VisualTestContext| {
         cx.read(|cx| cx.read_clipboard(gpui::ClipboardKind::Standard))
@@ -1037,4 +1031,149 @@ fn android_edit_shortcuts_send_ctrl_and_sync_clipboard(cx: &mut TestAppContext) 
     }
     assert!(key_usages.contains(&(0xe1, true)), "{key_usages:?}");
     pane.read_with(cx, |p, _| assert!(p.copies.is_empty()));
+}
+
+#[gpui::test]
+fn scroll_pinch_and_keys_require_control_and_work_right_after_click(cx: &mut TestAppContext) {
+    let shim = Shim::start();
+    let (pane, mut cx) = mount(&shim.paths, cx);
+    let cx = &mut cx;
+    go_live(&pane, cx);
+    let center = pane.read_with(cx, |p, _| p.placed.get().unwrap().screen.center());
+    cx.update(|window, cx| {
+        let focus = pane.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    cx.run_until_parked_with_frame();
+
+    let send_accidental = |cx: &mut VisualTestContext| {
+        // Trackpad scroll + momentum.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: center,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(0.))),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::ScrollEvent {
+            position: center,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::ScrollEvent {
+            position: center,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(0.))),
+            touch_phase: gpui::TouchPhase::Ended,
+            ..Default::default()
+        });
+        // Mouse wheel.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: center,
+            delta: gpui::ScrollDelta::Lines(point(0., -2.)),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        // Pinch.
+        cx.simulate_event(gpui::PinchEvent {
+            position: center,
+            delta: 0.,
+            modifiers: Modifiers::none(),
+            phase: gpui::TouchPhase::Started,
+        });
+        cx.simulate_event(gpui::PinchEvent {
+            position: center,
+            delta: 0.2,
+            modifiers: Modifiers::none(),
+            phase: gpui::TouchPhase::Moved,
+        });
+        cx.simulate_event(gpui::PinchEvent {
+            position: center,
+            delta: 0.,
+            modifiers: Modifiers::none(),
+            phase: gpui::TouchPhase::Ended,
+        });
+        // Keys while pane has focus.
+        cx.simulate_keystrokes("enter cmd-a");
+        cx.run_until_parked_with_frame();
+    };
+
+    // Nobody in control: scrolling, pinching, and typing do nothing.
+    send_accidental(cx);
+    assert_eq!(shim.input(), []);
+    assert_eq!(control(&pane, cx), None);
+
+    // An agent takes control: scrolling, pinching, and typing still do nothing.
+    let agent = Actor::Agent {
+        session: "agent-1".into(),
+        turn: None,
+    };
+    let mut daemon = shim.daemon();
+    write_gated(
+        &mut daemon,
+        Features::EMPTY,
+        &Request::Input {
+            actor: agent.clone(),
+            event: InputEvent::Button {
+                button: Button::Home,
+                phase: Press::Down,
+            },
+        },
+    )
+    .unwrap();
+    wait("agent control", cx, |cx| {
+        control(&pane, cx) == Some(agent.clone())
+    });
+    send_accidental(cx);
+    assert!(
+        shim.input().iter().all(|(actor, _)| *actor != Actor::User),
+        "unexpected user input while agent has control: {:?}",
+        shim.input()
+    );
+    assert_eq!(control(&pane, cx), Some(agent));
+
+    // Deliberate click takes control, and a wheel scroll immediately after
+    // (before the shim confirms control) works without waiting.
+    cx.simulate_click(center, Modifiers::none());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: center,
+        delta: gpui::ScrollDelta::Lines(point(0., -2.)),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    wait("user control and scroll", cx, |cx| {
+        let user_downs = shim
+            .input()
+            .iter()
+            .filter(|(actor, e)| {
+                *actor == Actor::User
+                    && matches!(
+                        e,
+                        InputEvent::Touch {
+                            phase: TouchPhase::Down,
+                            ..
+                        }
+                    )
+            })
+            .count();
+        control(&pane, cx) == Some(Actor::User) && user_downs >= 2
+    });
+
+    // After handing back, scroll/pinch/keys stop working immediately.
+    let before = shim.input().len();
+    pane.update(cx, |p, cx| p.hand_back(cx));
+    send_accidental(cx);
+    wait("released", cx, |cx| control(&pane, cx).is_none());
+    // Only the lift from hand_back (at most) may have been sent; no new press or key.
+    let after = &shim.input()[before..];
+    assert!(
+        !after.iter().any(|(actor, e)| *actor == Actor::User
+            && matches!(
+                e,
+                InputEvent::Touch {
+                    phase: TouchPhase::Down,
+                    ..
+                } | InputEvent::Key { .. }
+            )),
+        "unexpected user input after hand_back: {after:?}"
+    );
 }

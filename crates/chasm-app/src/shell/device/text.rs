@@ -123,6 +123,9 @@ impl InputHandler for DeviceInput {
         let selected = start..(selected.end + offset).clamp(start, len);
         let preedit = (!text.is_empty()).then_some(Preedit { text, selected });
         let _ = self.pane.update(cx, |pane, cx| {
+            if !pane.has_control() {
+                return;
+            }
             pane.preedit = preedit;
             cx.notify();
         });

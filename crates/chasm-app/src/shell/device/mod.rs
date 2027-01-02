@@ -201,6 +201,15 @@ impl Locked {
     }
 }
 
+/// Control change sent to the shim that `state.control` hasn't confirmed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingControl {
+    /// Deliberate user input (click, button, rotate, fold) was sent.
+    Claimed,
+    /// `Request::Release` was sent.
+    Released,
+}
+
 /// Only the shell of the machine Chasm runs on has these, so the hub and the
 /// actions they use are the local ones.
 struct DevicePane {
@@ -214,6 +223,7 @@ struct DevicePane {
     connection: Connection,
     features: Features,
     state: Option<DeviceState>,
+    pending_control: Option<PendingControl>,
     /// Requests for what the user copies.
     copies: Vec<u64>,
     timeline: Timeline,
@@ -320,6 +330,7 @@ impl DevicePane {
             connection: Connection::Connecting,
             features: Features::EMPTY,
             state: None,
+            pending_control: None,
             copies: Vec::new(),
             timeline: Timeline::new(changed.clone(), path),
             frames: Frames::new(changed),
@@ -446,6 +457,7 @@ impl DevicePane {
     /// Forgets what is held on a device that no longer holds it: a shim
     /// lets go of everything a viewer held once that is gone.
     fn forget_input(&mut self) {
+        self.pending_control = None;
         self.gestures.forget();
         self.keys.forget();
         self.preedit = None;
@@ -511,6 +523,9 @@ impl DevicePane {
             News::Refused { reason, detail, .. } => {
                 // A finger the shim has already lifted, as on taking over.
                 if reason != Refusal::BadRequest {
+                    if self.pending_control == Some(PendingControl::Claimed) {
+                        self.pending_control = None;
+                    }
                     self.complain(detail.into(), cx);
                 }
                 return;
@@ -549,6 +564,19 @@ impl DevicePane {
     }
 
     fn set_state(&mut self, state: DeviceState) {
+        let had_user = self.control() == Some(&Actor::User);
+        let now_user = state.control == Some(Actor::User);
+        match self.pending_control {
+            Some(PendingControl::Claimed) if now_user => self.pending_control = None,
+            Some(PendingControl::Released) if !now_user => self.pending_control = None,
+            _ => {}
+        }
+        if had_user && !now_user && self.pending_control != Some(PendingControl::Claimed) {
+            self.gestures.drop_active();
+            self.keys.forget();
+            self.preedit = None;
+            self.wheel = None;
+        }
         if let Some(screen) = state.screen.as_ref()
             && let Some(shape) = Shape::of(screen)
         {
@@ -617,6 +645,23 @@ impl DevicePane {
 
     fn control(&self) -> Option<&Actor> {
         self.state.as_ref()?.control.as_ref()
+    }
+
+    /// Whether the user has control, including right after a deliberate click
+    /// or button press before the shim confirms it.
+    pub(super) fn has_control(&self) -> bool {
+        match self.pending_control {
+            Some(PendingControl::Claimed) => true,
+            Some(PendingControl::Released) => false,
+            None => self.control() == Some(&Actor::User),
+        }
+    }
+
+    /// Marks that a deliberate user action has claimed control.
+    pub(super) fn claim_control(&mut self) {
+        if self.link.is_some() && !self.held_still() {
+            self.pending_control = Some(PendingControl::Claimed);
+        }
     }
 
     /// The session in control of the device.
@@ -740,6 +785,11 @@ impl DevicePane {
     }
 
     fn tick_wheel(&mut self) -> Option<Duration> {
+        if !self.has_control() {
+            self.gestures.lift();
+            self.send_gestures();
+            return None;
+        }
         let next = match self.placed.get() {
             Some(placed) => self.gestures.tick(Instant::now(), placed.shape),
             None => {
@@ -772,13 +822,13 @@ impl DevicePane {
             }
             return;
         }
+        if !self.phase().is_live() || !self.has_control() {
+            return;
+        }
         let key = &event.keystroke;
         if key.modifiers.secondary(cx) && !key.modifiers.shift && key.key == "v" {
             cx.stop_propagation();
             return self.paste(cx);
-        }
-        if !self.phase().is_live() {
-            return;
         }
         let mut key = key.clone();
         if self.is_android() && key.modifiers.platform {
@@ -823,6 +873,7 @@ impl DevicePane {
     fn chord(&mut self, keys: &'static str) {
         if self.phase().is_live()
             && !self.held_still()
+            && self.has_control()
             && let Ok(key) = gpui::Keystroke::parse(keys)
             && let Some(events) = self.keys.down(&key, false)
         {
@@ -853,7 +904,7 @@ impl DevicePane {
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.preedit = None;
         cx.notify();
-        if text.is_empty() || !self.phase().is_live() {
+        if text.is_empty() || !self.phase().is_live() || !self.has_control() {
             return;
         }
         if let Err(why) = self.capability(|c| &c.text) {
@@ -873,6 +924,9 @@ impl DevicePane {
 
     /// Enters the text on the Mac's clipboard.
     fn paste(&mut self, cx: &mut Context<Self>) {
+        if !self.phase().is_live() || !self.has_control() {
+            return;
+        }
         let item = chasm_editor::take_clipboard(cx);
         match item.and_then(|item| item.text()).filter(|t| !t.is_empty()) {
             Some(text) => self.insert_text(&text, cx),
@@ -921,6 +975,7 @@ impl DevicePane {
             return self.complain("This device doesn't support that button.".into(), cx);
         }
         let press = move |phase| InputEvent::Button { button, phase };
+        self.claim_control();
         self.send(vec![press(Press::Down)]);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PRESS).await;
@@ -935,6 +990,7 @@ impl DevicePane {
         }
         self.gestures.lift();
         self.send_gestures();
+        self.claim_control();
         self.send(vec![InputEvent::Rotate { to }]);
     }
 
@@ -958,6 +1014,7 @@ impl DevicePane {
         }
         self.gestures.lift();
         self.send_gestures();
+        self.claim_control();
         self.send(vec![InputEvent::Fold { to }]);
     }
 
@@ -981,8 +1038,13 @@ impl DevicePane {
         self.gestures.lift();
         self.send_gestures();
         self.let_go(cx);
+        self.wheel = None;
+        let had_control = self.has_control();
         if let Some(link) = &self.link {
+            self.pending_control = had_control.then_some(PendingControl::Released);
             link.send(Request::Release { actor: Actor::User });
+        } else {
+            self.pending_control = None;
         }
     }
 
