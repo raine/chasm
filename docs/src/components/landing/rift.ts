@@ -110,6 +110,14 @@ export function mount(frame: HTMLElement, landed: (count: number, more: boolean,
     den: { x: 0, roof: 0 },
     bands: undefined,
     cover: undefined,
+    lane: (x, y) => lane(chute, x, y),
+    ground(x) {
+      if (floor === Infinity) return Infinity;
+      const next = basinPts.findIndex(([px]) => px > x);
+      const i = next < 0 ? basinPts.length - 1 : Math.max(1, next);
+      const [a, b] = [basinPts[i - 1], basinPts[i]];
+      return a[1] + ((b[1] - a[1]) * (x - a[0])) / (b[0] - a[0]);
+    },
     middle(from, to) {
       let sum = 0;
       let all = 0;

@@ -1,8 +1,9 @@
 /**
  * How a rock comes apart. The physics swaps a rock for its pieces at once, and
  * puts them where they fit between the walls. Here the rock is cut into chunks
- * that fill it as it was drawn, one for each piece, and each chunk moves over to
- * its piece and wears down to the shape of a stone on the way.
+ * that fill it as it was drawn, one for each piece. Each chunk sinks in between
+ * the walls, which the rock was too wide for, moves over to its piece and wears
+ * down to the shape of a stone on the way.
  */
 import { GRAVITY, radius, type Point, type Stone } from './tumble';
 
@@ -17,15 +18,23 @@ interface Shard {
   turn: number;
   /** As it breaks off and as the stone that it becomes, both around its middle and before its turn. */
   faces: { from: Vec[]; to: Vec[]; raw: boolean }[];
+  /** Its outline, in the same two shapes. */
+  rim: { from: Vec; to: Vec }[];
+  /** How far it was from where it fits as it broke off. */
+  stuck: Point;
+  /** It broke off from one that was between the walls already. */
+  inside: boolean;
 }
 /** How a stone is drawn. */
 export interface Look { z: number; glow: number; light: number }
-export interface Pose extends Look { x: number; y: number; turn: number; worn: number }
+export interface Pose extends Look { x: number; y: number; turn: number; worn: number; inside: boolean }
 export type Draw = (points: Vec[], glow: number) => void;
 
 /** Seconds until the chunks are where their pieces are, and when they begin and end to change their shape. */
 const PARTS = 0.3;
 const WEARS = [0.1, 0.34];
+/** Seconds until they are between the walls. */
+const SINKS = 0.12;
 
 const clamp = (v: number) => Math.max(0, Math.min(1, v));
 const ease = (v: number) => clamp(v) ** 2 * (3 - 2 * clamp(v));
@@ -96,10 +105,16 @@ const bendable = (points: Vec[]) =>
     return Array.from({ length: count }, (_, n) => a.map((v, k) => mix(v, b[k], n / count)) as Vec);
   });
 
-/** `stone` has the facets of a stone with a radius of 1, and `look` says how one is drawn that is whole. */
-export function shards(stone: Vec[][], look: (s: Stone) => Look) {
+/**
+ * `stone` has the facets of a stone with a radius of 1, and `look` says how one
+ * is drawn that is whole, be it a rock over the rims or `inside`. `lane` is from
+ * wall to wall at a height where `x` is, and `ground` how far down it goes there.
+ */
+export function shards(stone: Vec[][], look: (s: Stone, inside: boolean) => Look, lane: (x: number, y: number) => Point, ground: (x: number) => number) {
   const outline = hull(stone.flat());
   const broken = new Map<Stone, Shard>();
+  /** All that ever broke off, which stay between the walls. */
+  const pieces = new WeakSet<Stone>();
 
   /** How high a stone with a radius of 1 is at a place. */
   function rise(x: number, y: number) {
@@ -111,21 +126,41 @@ export function shards(stone: Vec[][], look: (s: Stone) => Look) {
     return 0;
   }
 
+  /** How far a chunk at a place has to move to fit between the walls, or to stick out as far on both sides. */
+  function fit(s: Stone, { rim }: Shard, x: number, y: number, turn: number, worn: number): Point {
+    const line = rim.map(({ from, to }) => spun(mix(from[0], to[0], worn), mix(from[1], to[1], worn), turn));
+    const up = Math.min(0, ...line.map(([px, py]) => ground(x + px) - y - py));
+    let [least, most] = [-Infinity, Infinity];
+    for (const [px, py] of line) {
+      const [low, high] = lane(s.x, y + up + py);
+      least = Math.max(least, low - x - px);
+      most = Math.min(most, high - x - px);
+    }
+    return [least > most ? (least + most) / 2 : Math.max(least, Math.min(most, 0)), up];
+  }
+
   function pose(s: Stone, now: number): Pose {
-    const whole = look(s);
+    const whole = look(s, pieces.has(s));
     const shard = broken.get(s);
-    if (!shard) return { ...whole, x: s.x, y: s.y, turn: s.turn, worn: 1 };
+    if (!shard) return { ...whole, x: s.x, y: s.y, turn: s.turn, worn: 1, inside: pieces.has(s) };
     const { rock, off } = shard;
     const t = Math.max(0, now - shard.since) / 1000;
     const part = ease(t / PARTS);
+    const sunk = ease(t / SINKS);
+    const worn = ease((t - WEARS[0]) / (WEARS[1] - WEARS[0]));
+    const turn = mix(shard.turn, s.turn, part);
+    const x = mix(rock.x + rock.vx * 0.5 * t + off[0], s.x, part);
+    const y = mix(rock.y + rock.vy * 0.62 * t + (GRAVITY / 2) * t * t + off[1], s.y, part);
+    const [across, up] = fit(s, shard, x, y, turn, worn);
     return {
-      x: mix(rock.x + rock.vx * 0.5 * t + off[0], s.x, part),
-      y: mix(rock.y + rock.vy * 0.62 * t + (GRAVITY / 2) * t * t + off[1], s.y, part),
-      z: mix(rock.z, whole.z, part),
-      turn: mix(shard.turn, s.turn, part),
+      x: x + across - shard.stuck[0] * (1 - sunk),
+      y: y + up - shard.stuck[1] * (1 - sunk),
+      z: mix(rock.z, whole.z, sunk),
+      turn,
       glow: mix(rock.glow, whole.glow, part),
       light: mix(rock.light, whole.light, part),
-      worn: ease((t - WEARS[0]) / (WEARS[1] - WEARS[0])),
+      worn,
+      inside: shard.inside || t >= SINKS,
     };
   }
 
@@ -141,11 +176,13 @@ export function shards(stone: Vec[][], look: (s: Stone) => Look) {
   return {
     pose,
     has: (s: Stone) => broken.has(s),
+    /** Whether a stone broke off from a rock. */
+    isPiece: (s: Stone) => pieces.has(s),
     /** Cuts a rock into its pieces. */
-    split(rock: Stone, pieces: Stone[], now: number) {
+    split(rock: Stone, parts: Stone[], now: number) {
       const was = pose(rock, now);
       // The light stays whole, or the walls would go dark at once.
-      const bright = pieces.reduce((a, b) => ((b.grains ?? 1) > (a.grains ?? 1) ? b : a));
+      const bright = parts.reduce((a, b) => ((b.grains ?? 1) > (a.grains ?? 1) ? b : a));
 
       /** Cuts what is left across its length, or `angle`, until there is a chunk for each piece. */
       const cut = (group: Stone[], faces: Face[], around: Point[], angle: number) => {
@@ -182,27 +219,33 @@ export function shards(stone: Vec[][], look: (s: Stone) => Look) {
         const off = [0, 1].map((k) => around.reduce((sum, p) => sum + p[k], 0) / around.length) as Point;
         const own = around.map(([x, y]) => spun(x - off[0], y - off[1], -piece.turn));
         const size = radius(piece);
-        broken.set(piece, {
+        // As far out in the stone as it is in the chunk.
+        const wear = ([x, y]: Vec): Vec => {
+          if (Math.hypot(x, y) < 1e-6) return [0, 0, rise(0, 0) * size];
+          const far = reach(outline, x, y) / Math.max(1, reach(own, x, y));
+          return [x * far * size, y * far * size, rise(x * far, y * far) * size];
+        };
+        const shard: Shard = {
           since: now,
           rock: { x: was.x, y: was.y, z: was.z, vx: rock.vx, vy: rock.vy, glow: was.glow, light: piece === bright ? was.light : 0 },
           off,
           turn: piece.turn,
           faces: faces.map(({ points, raw }) => {
             const from = bendable(points.map(([x, y, z]): Vec => [...spun(x - off[0], y - off[1], -piece.turn), z]));
-            const to = from.map(([x, y]): Vec => {
-              if (Math.hypot(x, y) < 1e-6) return [0, 0, rise(0, 0) * size];
-              // As far out in the stone as it is in the chunk.
-              const far = reach(outline, x, y) / Math.max(1, reach(own, x, y));
-              return [x * far * size, y * far * size, rise(x * far, y * far) * size];
-            });
-            return { from, to, raw };
+            return { from, to: from.map(wear), raw };
           }),
-        });
+          rim: bendable(own.map(([x, y]): Vec => [x, y, 0])).map((from) => ({ from, to: wear(from) })),
+          stuck: [0, 0],
+          inside: was.inside,
+        };
+        shard.stuck = fit(piece, shard, was.x + off[0], was.y + off[1], piece.turn, 0);
+        broken.set(piece, shard);
+        pieces.add(piece);
       };
 
       const faces = facets(rock, was);
-      const [first, last] = [...pieces].sort((a, b) => a.y - b.y).filter((_, i, list) => !i || i === list.length - 1);
-      if (last) cut(pieces, faces, hull(faces.flatMap((f) => f.points)), Math.atan2(last.y - first.y, last.x - first.x));
+      const [first, last] = [...parts].sort((a, b) => a.y - b.y).filter((_, i, list) => !i || i === list.length - 1);
+      if (last) cut(parts, faces, hull(faces.flatMap((f) => f.points)), Math.atan2(last.y - first.y, last.x - first.x));
       broken.delete(rock);
     },
     /** Forgets the chunks that have become stones. */

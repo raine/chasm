@@ -43,6 +43,10 @@ export interface Scene {
   bands?: { top: number; bottom: number }[];
   /** Opaque vertical band that covers the chasm (the demo window). */
   cover?: [number, number];
+  /** From wall to wall where the stones are, in the chute where `x` is. */
+  lane(x: number, y: number): Point;
+  /** How far down the ground is, if it is there at all. */
+  ground(x: number): number;
   /** The middle of the chasm in the part of the page from `from` to `to`. */
   middle(from: number, to: number): number;
 }
@@ -253,7 +257,7 @@ const UNIT_STONE = (() => {
 
 const STONE_FACETS = Array.from({ length: STONE_VERTS / 3 }, (_, f) => [0, 1, 2].map((v): Vec => [...UNIT_STONE.subarray((f * 3 + v) * 9, (f * 3 + v) * 9 + 3)] as Vec));
 /** Whether a stone is drawn over the page, and not behind the rims. */
-const over = (s: Stone) => !!s.thrown || radius(s) > SIZE * 1.5;
+const overRims = (s: Stone) => !!s.thrown || radius(s) > SIZE * 1.5;
 
 function fract(x: number) {
   return x - Math.floor(x);
@@ -724,7 +728,14 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     glow = 0,
   ) => solidsStream.facet(ax, ay, az, ax, bx, by, bz, bx, cx, cy, cz, cx, cr, cg, cb, glow);
 
-  const chunks = shards(STONE_FACETS, (s) => ({ z: over(s) ? -2 : NEAR, glow: over(s) ? 0.3 : 0.5, light: 1.5 + (s.grains ?? 1) * 0.14 }));
+  const { lane, ground } = scene();
+  const chunks = shards(
+    STONE_FACETS,
+    (s, inside) => ({ z: !inside && overRims(s) ? -2 : NEAR, glow: !inside && overRims(s) ? 0.3 : 0.5, light: 1.5 + (s.grains ?? 1) * 0.14 }),
+    lane,
+    ground,
+  );
+  const over = (s: Stone) => overRims(s) && !chunks.isPiece(s);
   let sparks: { x: number; y: number; vx: number; vy: number; left: number }[] = [];
   let crumbs: { x: number; y: number; z: number; vx: number; vy: number; turn: number; spin: number; size: number; left: number }[] = [];
   let top = -1;
@@ -935,9 +946,12 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
       }
     }
     pit.state.extra?.facets(pitFacet);
-    const looseVerts = solidsStream.len / STRIDE;
-    for (const f of viewFalling) if (chunks.has(f)) chunks.draw(f, now, (points, glow) => solidsStream.shape(points, MINT, glow));
-    const chunkVerts = solidsStream.len / STRIDE - looseVerts;
+    const drawChunks = (inside: boolean) => {
+      for (const f of viewFalling) if (chunks.has(f) && chunks.pose(f, now).inside === inside) chunks.draw(f, now, (points, glow) => solidsStream.shape(points, MINT, glow));
+      return solidsStream.len / STRIDE;
+    };
+    const insideEnd = drawChunks(true);
+    const chunksEnd = drawChunks(false);
     if (solidsStream.len) upload(loose, solidsStream, gl.STREAM_DRAW);
 
     const lampX = light?.[0] ?? 0;
@@ -1078,9 +1092,9 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
       if (drawRows) gl.drawArrays(gl.TRIANGLES, holes + firstRow * 60, drawRows * 60);
       if (drawIsles) gl.drawArrays(gl.TRIANGLES, isleStart, isleCount);
       if (drawFloor) gl.drawArrays(gl.TRIANGLES, floorStart, floorCount);
-      if (looseVerts) {
+      if (insideEnd) {
         gl.bindVertexArray(loose.array);
-        gl.drawArrays(gl.TRIANGLES, 0, looseVerts);
+        gl.drawArrays(gl.TRIANGLES, 0, insideEnd);
       }
       if (hasStones) {
         gl.useProgram(stoneProg.made);
@@ -1104,12 +1118,12 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
           }
         }
       }
-      if (chunkVerts) {
+      if (chunksEnd > insideEnd) {
         // The rock that they were part of was over the rims.
         gl.disable(gl.STENCIL_TEST);
         gl.useProgram(rock.made);
         gl.bindVertexArray(loose.array);
-        gl.drawArrays(gl.TRIANGLES, looseVerts, chunkVerts);
+        gl.drawArrays(gl.TRIANGLES, insideEnd, chunksEnd - insideEnd);
         gl.enable(gl.STENCIL_TEST);
       }
       if (pointCount) {
