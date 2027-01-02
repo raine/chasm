@@ -6,6 +6,7 @@
  */
 import { dweller, type Dweller } from './dweller';
 import { SHADOWS, SHADOWS_HEAD, rimTable } from './rift-shadows';
+import { shards } from './shards';
 import { SIZE, radius, type Point, type Stone } from './tumble';
 
 type Vec = [number, number, number];
@@ -250,6 +251,10 @@ const UNIT_STONE = (() => {
   return out;
 })();
 
+const STONE_FACETS = Array.from({ length: STONE_VERTS / 3 }, (_, f) => [0, 1, 2].map((v): Vec => [...UNIT_STONE.subarray((f * 3 + v) * 9, (f * 3 + v) * 9 + 3)] as Vec));
+/** Whether a stone is drawn over the page, and not behind the rims. */
+const over = (s: Stone) => !!s.thrown || radius(s) > SIZE * 1.5;
+
 function fract(x: number) {
   return x - Math.floor(x);
 }
@@ -302,6 +307,26 @@ class FloatStream {
   facetVec(points: [Vec, Vec, Vec], middles: Vec, color: Vec, glow = 0) {
     const [a, b, c] = points;
     this.facet(a[0], a[1], a[2], middles[0], b[0], b[1], b[2], middles[1], c[0], c[1], c[2], middles[2], color[0], color[1], color[2], glow);
+  }
+  /** A flat shape with any number of corners, of which only the outline is an edge. */
+  shape(points: Vec[], color: Vec, glow: number) {
+    const n = [0, 0, 0];
+    points.forEach((a, i) => {
+      const b = points[(i + 1) % points.length];
+      for (let k = 0; k < 3; k++) n[k] += (a[(k + 1) % 3] - b[(k + 1) % 3]) * (a[(k + 2) % 3] + b[(k + 2) % 3]);
+    });
+    const long = Math.hypot(...n);
+    if (long < 1e-6) return;
+    this.grow(STRIDE * 3 * (points.length - 2));
+    for (let i = 1; i + 1 < points.length; i++) {
+      // Far from the edges that are only between two triangles.
+      const inner = [0, i + 2 < points.length ? 1000 : 0, i > 1 ? 1000 : 0];
+      [points[0], points[i], points[i + 1]].forEach((p, c) => {
+        const corner = inner.map((far, k) => far + Number(k === c));
+        this.data.set([...p, p[0], n[0] / long, n[1] / long, n[2] / long, ...color, ...corner, glow], this.len);
+        this.len += STRIDE;
+      });
+    }
   }
   point(x: number, y: number, z: number, wide: number, r: number, g: number, b: number) {
     this.grow(7);
@@ -699,6 +724,7 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     glow = 0,
   ) => solidsStream.facet(ax, ay, az, ax, bx, by, bz, bx, cx, cy, cz, cx, cr, cg, cb, glow);
 
+  const chunks = shards(STONE_FACETS, (s) => ({ z: over(s) ? -2 : NEAR, glow: over(s) ? 0.3 : 0.5, light: 1.5 + (s.grains ?? 1) * 0.14 }));
   let sparks: { x: number; y: number; vx: number; vy: number; left: number }[] = [];
   let crumbs: { x: number; y: number; z: number; vx: number; vy: number; turn: number; spin: number; size: number; left: number }[] = [];
   let top = -1;
@@ -754,7 +780,7 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
 
     const viewMin = top - 80;
     const viewMax = top + tall + 80;
-    const over = (st: Stone) => st.thrown || radius(st) > SIZE * 1.5;
+    chunks.settle(now);
 
     let lightCount = 0;
     const addLight = (lx: number, ly: number, lz: number, lw: number) => {
@@ -810,7 +836,8 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     for (let i = 0; i < maxFallLights && lightCount < LIGHTS; i++) {
       const f = viewFalling[i];
       if (f === keyStone) key = lightCount;
-      addLight(f.x, f.y, over(f) ? 0 : NEAR, 1.5 + (f.grains ?? 1) * 0.14);
+      const at = chunks.pose(f, now);
+      addLight(at.x, at.y, at.z, at.light);
     }
 
     warmBuf.length = 0;
@@ -849,7 +876,7 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     looseInstStream.reset();
     for (let i = 0; i < viewFalling.length; i++) {
       const f = viewFalling[i];
-      if (!over(f)) looseInstStream.stoneInst(f.x, f.y, NEAR, radius(f), f.turn, 0.5, 0);
+      if (!over(f) && !chunks.has(f)) looseInstStream.stoneInst(f.x, f.y, NEAR, radius(f), f.turn, 0.5, 0);
     }
     for (let i = 0; i < slidBuf.length; i++) {
       const st = slidBuf[i];
@@ -866,7 +893,7 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     const insideInst = looseInstStream.len / INST_STRIDE;
     for (let i = 0; i < viewFalling.length; i++) {
       const f = viewFalling[i];
-      if (over(f)) looseInstStream.stoneInst(f.x, f.y, -2, radius(f), f.turn, 0.3, 0);
+      if (over(f) && !chunks.has(f)) looseInstStream.stoneInst(f.x, f.y, -2, radius(f), f.turn, 0.3, 0);
     }
     const outsideInst = looseInstStream.len / INST_STRIDE - insideInst;
     if (looseInstStream.len) upload(looseInstBuf, looseInstStream, gl.STREAM_DRAW);
@@ -909,6 +936,8 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     }
     pit.state.extra?.facets(pitFacet);
     const looseVerts = solidsStream.len / STRIDE;
+    for (const f of viewFalling) if (chunks.has(f)) chunks.draw(f, now, (points, glow) => solidsStream.shape(points, MINT, glow));
+    const chunkVerts = solidsStream.len / STRIDE - looseVerts;
     if (solidsStream.len) upload(loose, solidsStream, gl.STREAM_DRAW);
 
     const lampX = light?.[0] ?? 0;
@@ -949,7 +978,7 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     }
     for (let i = 0; i < viewFalling.length; i++) {
       const f = viewFalling[i];
-      if (over(f)) continue;
+      if (over(f) || chunks.has(f)) continue;
       // What the eye keeps of a fast stone.
       for (let k = 1; k < 7; k++) {
         pointsStream.point(f.x - f.vx * k * 0.006, f.y - f.vy * k * 0.006, NEAR, 15 - k * 1.6, 0.05, 0.22 - k * 0.03, 0.13 - k * 0.018);
@@ -1075,6 +1104,14 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
           }
         }
       }
+      if (chunkVerts) {
+        // The rock that they were part of was over the rims.
+        gl.disable(gl.STENCIL_TEST);
+        gl.useProgram(rock.made);
+        gl.bindVertexArray(loose.array);
+        gl.drawArrays(gl.TRIANGLES, looseVerts, chunkVerts);
+        gl.enable(gl.STENCIL_TEST);
+      }
       if (pointCount) {
         gl.useProgram(dots.made);
         gl.uniform2f(dots.u.eye, eye[0], eye[1]);
@@ -1155,14 +1192,17 @@ export function drawn(frame: HTMLElement, scene: () => Scene, say: Parameters<ty
     end(x: number, y: number) {
       ended = { x, y, at: performance.now() };
     },
-    /** What flies off a rock that breaks. */
-    burst(s: Stone) {
+    /** What flies off a rock that breaks, and the pieces that it breaks into. */
+    burst(s: Stone, pieces?: Stone[]) {
+      const now = performance.now();
+      const at = chunks.pose(s, now);
+      if (pieces && !still) chunks.split(s, pieces, now);
       if (!visible(s.y, s.y)) return;
       const size = radius(s);
       for (let i = 0; i < 6 + s.grains! * 2.5; i++) {
         const angle = Math.random() * Math.PI * 2;
         const pace = 80 + Math.random() * 90 * Math.sqrt(s.grains!);
-        sparks.push({ x: s.x + Math.cos(angle) * size * 0.7, y: s.y + Math.sin(angle) * size * 0.7, vx: Math.cos(angle) * pace, vy: Math.sin(angle) * pace + s.vy * 0.3, left: 0.2 + Math.random() * 0.45 });
+        sparks.push({ x: at.x + Math.cos(angle) * size * 0.7, y: at.y + Math.sin(angle) * size * 0.7, vx: Math.cos(angle) * pace, vy: Math.sin(angle) * pace + s.vy * 0.3, left: 0.2 + Math.random() * 0.45 });
       }
     },
     crumble(s: Stone, out: boolean) {

@@ -64,7 +64,7 @@ export const SIZE = 8;
 const SHAPE = [1, 0.86, 1.04, 0.82, 0.98, 0.9];
 const COS6 = SHAPE.map((_, i) => Math.cos((i / 6) * Math.PI * 2));
 const SIN6 = SHAPE.map((_, i) => Math.sin((i / 6) * Math.PI * 2));
-const GRAVITY = 2600;
+export const GRAVITY = 2600;
 const STEP = 1 / 480;
 const BOUNCE = 0.5;
 const FRICTION = 0.22;
@@ -452,7 +452,7 @@ let wasmRun: ((
   seconds: number,
   knock: (stone: Stone, speed: number, on: Surface) => void,
   rest: (stone: Stone) => void,
-  broke: (rock: Stone) => void,
+  broke: (rock: Stone, pieces: Stone[]) => void,
 ) => boolean) | null = null;
 let wasmAsked = false;
 
@@ -468,7 +468,7 @@ function requestWasm() {
 /**
  * Moves the stones that fall by `seconds`. `lying` are the ones at rest, which
  * don't move again. `knock` hears of every hit, and `rest` of every stone that
- * has come to rest. `broke` hears of every rock that breaks.
+ * has come to rest. `broke` hears of every rock that breaks, and of its pieces.
  */
 export function tumble(
   falling: Stone[],
@@ -477,7 +477,7 @@ export function tumble(
   seconds: number,
   knock: (stone: Stone, speed: number, on: Surface) => void,
   rest: (stone: Stone) => void,
-  broke: (rock: Stone) => void = () => {},
+  broke: (rock: Stone, pieces: Stone[]) => void = () => {},
 ) {
   if (!falling.length) return;
   if (wasmRun) {
@@ -586,10 +586,11 @@ export function tumble(
           }
         }
         if (meets || wedged) {
-          falling.splice(falling.indexOf(s), 1, ...shatter(s, falling, lying, nearLying, chute));
+          const pieces = shatter(s, falling, lying, nearLying, chute);
+          falling.splice(falling.indexOf(s), 1, ...pieces);
           fallGridDirty = true;
           orderIntact = false;
-          broke(s);
+          broke(s, pieces);
           continue;
         }
       }
@@ -768,10 +769,11 @@ export function tumble(
         for (let k = 0; k < jaws.length; k++) jaw(s, rad, jaws[k], jt, jr);
       }
       if (!big && grains > 1 && s.age > HOLDS && (speed > 700 || (speed > 45 && (on === 'floor' || on === 'stone')))) {
-        falling.splice(falling.indexOf(s), 1, ...shatter(s, falling, lying, nearLying, chute));
+        const pieces = shatter(s, falling, lying, nearLying, chute);
+        falling.splice(falling.indexOf(s), 1, ...pieces);
         fallGridDirty = true;
         orderIntact = false;
-        broke(s);
+        broke(s, pieces);
         continue;
       }
       if (speed > 45) knock(s, speed, on);
@@ -789,10 +791,11 @@ export function tumble(
       s.still.since += dt;
       if (s.still.since > 0.3) {
         if (grains > 1) {
-          falling.splice(falling.indexOf(s), 1, ...shatter(s, falling, lying, nearLying, chute));
+          const pieces = shatter(s, falling, lying, nearLying, chute);
+          falling.splice(falling.indexOf(s), 1, ...pieces);
           fallGridDirty = true;
           orderIntact = false;
-          broke(s);
+          broke(s, pieces);
           continue;
         }
         falling.splice(falling.indexOf(s), 1);

@@ -496,9 +496,9 @@ export function mount(frame: HTMLElement, landed: (count: number, more: boolean,
         s.cold = false;
         save();
       },
-      (rock) => {
+      (rock, pieces) => {
         const grains = rock.grains!;
-        solid?.burst(rock);
+        solid?.burst(rock, pieces);
         if (!heard) return;
         crack({ force: clamp(0.35 + grains / 20), depth: clamp(rock.y / height), away: fastAway(rock.y), side: fastSide(rock.x), grains });
         // The page feels the big ones, while they can be seen.

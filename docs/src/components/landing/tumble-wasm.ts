@@ -62,7 +62,7 @@ export type WasmTumbleRunner = (
   seconds: number,
   knock: (stone: Stone, speed: number, on: Surface) => void,
   rest: (stone: Stone) => void,
-  broke: (rock: Stone) => void,
+  broke: (rock: Stone, pieces: Stone[]) => void,
 ) => boolean;
 
 async function instantiate(): Promise<WebAssembly.Instance> {
@@ -363,7 +363,7 @@ export async function initTumbleWasm(): Promise<WasmTumbleRunner> {
             voice: vCold[cc + 5],
           };
         }
-        broke(rock);
+        broke(rock, slotMap.slice(firstChild, firstChild + count));
       } else if (kind === 1) {
         const s = slotMap[slot];
         s.x = vEvF[fb + 1];
