@@ -13,10 +13,10 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use chasm_client::ctl::{self, Response};
 use chasm_core::channel::ChannelPaths;
 use chasm_core::clock::now_ms;
-use chasm_model::{Harness, SessionId};
+use chasm_model::{ActionId, Harness, SessionId};
 use chasm_protocol::{
-    ActResult, Action, Created, FetchBody, FetchError, FetchReq, LiveSnapshot, Rejection, SendMode,
-    TimelinePos, TimelineRow, Topic, TopicSnapshot, WorktreeRef,
+    ActResult, Action, Created, FetchBody, FetchError, FetchReq, LiveSnapshot, Rejection, Row,
+    SendMode, TimelinePos, TimelineRow, Topic, TopicSnapshot, WorktreeOpRow, WorktreeRef,
 };
 use clap::{Args, Subcommand};
 
@@ -70,6 +70,7 @@ pub enum Ci {
     Status,
     Unwatch,
 }
+mod bring_back;
 mod list;
 mod relocate;
 mod remove;
@@ -159,7 +160,8 @@ enum Command {
     /// into the receiver's running turn; otherwise it is queued after it.
     /// When the sender started the receiver (`chasm agent new`), the
     /// receiver's turn that takes it is reported back to the sender when it
-    /// ends; to any other agent, only with --report
+    /// ends; to any other agent, only with --report. An archived agent is
+    /// restored first, and its worktree if that was removed
     Send {
         agent: String,
         /// The prompt; else --file, else stdin
@@ -557,6 +559,15 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The worktree operation `id`, if it failed and was kept, unless
+    /// another client retried it since.
+    fn kept_op(&mut self, id: ActionId) -> Option<WorktreeOpRow> {
+        (self.chasmd.index().ok()?.into_iter()).find_map(|row| match row {
+            Row::WorktreeOp(op) if op.id == id && op.attempt == id => Some(*op),
+            _ => None,
+        })
+    }
+
     /// Prints the agent's digest.
     pub fn print_digest(&mut self, agent: &Agent, shown: digest::Shown, json: bool) -> Result<()> {
         if json {
@@ -660,6 +671,7 @@ pub fn run(paths: &ChannelPaths, cmd: AgentCmd) -> Result<ExitCode> {
         } => {
             let agent = ctx.resolve(&agent)?;
             let text = prompt(text, file)?;
+            let agent = bring_back::run(&mut ctx, agent, json)?;
             // An agent's message reaches the receiver in its running turn,
             // where it can act on it; the user's waits its turn.
             let mode = match steer || (me().is_some() && !queue && !interrupt) {

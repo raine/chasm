@@ -1,7 +1,7 @@
 //! `chasm agent move`.
 
 use anyhow::{Result, bail};
-use chasm_protocol::{ActResult, Action, Created, MoveTarget, Row};
+use chasm_protocol::{ActResult, Action, Created, MoveTarget};
 use clap::Args;
 
 use super::address::{Agent, handle};
@@ -96,14 +96,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, agent: Option<&str>, opts: MoveOpts) -> Res
         ActResult::Done { created, .. } => bail!(crate::unexpected("result", created)),
         ActResult::Rejected { reason } => {
             let mut message = rejection(&reason);
-            // The operation kept, unless another client retried it since.
-            let kept = ctx.chasmd.index().ok().and_then(|rows| {
-                rows.into_iter().find_map(|row| match row {
-                    Row::WorktreeOp(op) if op.id == id && op.attempt == id => Some(op),
-                    _ => None,
-                })
-            });
-            if let Some(op) = kept {
+            if let Some(op) = ctx.kept_op(id) {
                 message += &format!("\n{}", crate::add::retry_help(&op));
             }
             bail!("{message}")

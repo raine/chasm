@@ -14,7 +14,8 @@ chasm agent read feature-x --turns 3 --tools
 ```
 
 Name an agent by the address `list` prints (`feature-x`, `feature-x/2`,
-`project:feature-x`), a session ID or its unique prefix. A prompt can link a
+`project:feature-x`), a session ID or its unique prefix. An archived agent
+also goes by its worktree's name while no live one does. A prompt can link a
 session as `chasm://session/<id>` (or `chasm-<channel>://`) or mention it as
 `@session:<id>`: read it with `chasm agent read <id>`. Keep a `#<n>` suffix
 to read that turn alone. A `chasm://open?path=<path>` link names a folder,
@@ -29,6 +30,7 @@ chasm agent send feature-x --file notes.md
 
 - Your prompt goes into the receiver's running turn. `--queue` sends it
   after that turn; `--interrupt` stops the turn first.
+- An archived agent is restored first, and its worktree if that was removed.
 - Your workers, the agents you started without `--detach`, report back
   automatically: the last reply of the turn that took your prompt, a
   failure, or a question or approval for the user. The user sees the question in that

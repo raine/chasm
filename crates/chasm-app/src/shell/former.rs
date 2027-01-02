@@ -65,12 +65,14 @@ impl Shell {
             path: f.path.clone(),
         };
         let mut options = vec![];
-        if f.can_recreate
-            && let Some(branch) = &f.branch
-        {
-            options.push(Recovery::Recreate(worktree.clone(), branch.clone()));
-        } else if let Some(snapshot) = &f.snapshot {
-            options.push(Recovery::Restore(worktree.clone(), snapshot.clone()));
+        match f.way_back(project) {
+            Some(Action::RecreateWorktree { branch, .. }) => {
+                options.push(Recovery::Recreate(worktree.clone(), branch));
+            }
+            Some(Action::RestoreWorktree { snapshot, .. }) => {
+                options.push(Recovery::Restore(worktree.clone(), snapshot));
+            }
+            _ => {}
         }
         let sessions: Vec<_> = f
             .sessions

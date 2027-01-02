@@ -343,16 +343,7 @@ pub(super) fn new_worktree(
         ActResult::Done { created, .. } => bail!(crate::unexpected("result", created)),
         ActResult::Rejected { reason } => {
             let mut message = start_rejection(&chosen, &reason);
-            // The operation kept, unless another client retried it since.
-            let kept = ctx.chasmd.index().ok().and_then(|rows| {
-                rows.into_iter().find_map(|row| match row {
-                    chasm_protocol::Row::WorktreeOp(op) if op.id == id && op.attempt == id => {
-                        Some(op)
-                    }
-                    _ => None,
-                })
-            });
-            if let Some(op) = kept {
+            if let Some(op) = ctx.kept_op(id) {
                 message += &format!(
                     "\nthe setup and its first prompt wait: {}",
                     crate::add::retry_help(&op)

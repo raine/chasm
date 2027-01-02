@@ -62,6 +62,10 @@ reads and status checks after messages.
   stops one. Use `chasm agent approve`, `deny` or `answer` only as authorised
   by the user. Otherwise they answer in the worker's own chat: say which
   worker waits, but don't ask its question again.
+- Send a follow-up closely related to a finished worker's task to that worker,
+  also after it merged and was archived: `send` brings it back with its
+  worktree, whose branch may be behind by then. Start a new worker for
+  anything else.
 - Check `chasm agent list --children` after an interruption, to recover
   context, for a missing report or before final wrap-up. Use
   `chasm agent read <agent>` only for missing details. Interrupted turns

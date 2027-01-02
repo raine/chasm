@@ -7,12 +7,14 @@
 //! handle two projects share takes the project's name first,
 //! `chasm:agent-cli`. Every session, archived or not, is also named by its
 //! ID or a prefix of it that no other session's ID starts with, and by a
-//! prompt's mention of it, `@session:<id>`. Nothing is guessed: an address that names no session or several is an error
-//! listing the candidates.
+//! prompt's mention of it, `@session:<id>`. An archived session also goes
+//! by its worktree's handle, even once the worktree is gone, while that
+//! names nothing else. Nothing is guessed: an address that names no session
+//! or several is an error listing the candidates.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chasm_model::SessionId;
 use chasm_protocol::{Disposition, ProjectId, Row, SessionRole, SessionSummary, WorktreeRef};
@@ -84,6 +86,8 @@ impl Agents {
 pub struct Unresolved {
     pub input: String,
     pub ambiguous: bool,
+    /// Whether the candidates are archived agents.
+    pub archived: bool,
     /// What it could have meant: each candidate's address and title.
     pub candidates: Vec<(String, String)>,
 }
@@ -91,6 +95,11 @@ pub struct Unresolved {
 impl fmt::Display for Unresolved {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.ambiguous {
+            true if self.archived => write!(
+                f,
+                "{:?} names several archived agents; use the ID of one, newest first:",
+                self.input
+            )?,
             true => write!(f, "{:?} names several agents; use one of:", self.input)?,
             false if self.candidates.is_empty() => {
                 return write!(f, "no agent {:?}, and no agents are running", self.input);
@@ -102,6 +111,9 @@ impl fmt::Display for Unresolved {
             if !title.is_empty() {
                 write!(f, "  {title}")?;
             }
+        }
+        if !self.ambiguous {
+            write!(f, "\n`chasm agent list --archived` has archived ones too")?;
         }
         Ok(())
     }
@@ -197,8 +209,25 @@ impl Agents {
             .map_or_else(|| session.to_string(), |a| a.address.clone())
     }
 
-    /// The session `input` names.
+    /// The session `input` names: an archived one by its worktree's handle
+    /// only if nothing else goes by it.
     pub fn resolve(&self, input: &str) -> Result<&Agent, Unresolved> {
+        let unresolved = match self.resolve_listed(input) {
+            Err(unresolved) if !unresolved.ambiguous => unresolved,
+            resolved => return resolved,
+        };
+        match self.archived_by_handle(input).as_slice() {
+            [] => Err(unresolved),
+            [one] => Ok(one),
+            many => Err(Unresolved {
+                archived: true,
+                ..self.unresolved(input, true, many)
+            }),
+        }
+    }
+
+    /// The session `input` names, an archived one only by its ID.
+    fn resolve_listed(&self, input: &str) -> Result<&Agent, Unresolved> {
         let matches = self.matching(input);
         match matches.as_slice() {
             [one] => Ok(one),
@@ -207,6 +236,55 @@ impl Agents {
                 Err(self.unresolved(input, false, &live))
             }
             many => Err(self.unresolved(input, true, many)),
+        }
+    }
+
+    /// The archived agents whose worktree's handle is `input`, the latest
+    /// archived first. Side chats come back with the chat they are of.
+    fn archived_by_handle(&self, input: &str) -> Vec<&Agent> {
+        let (project, name) = match input.split_once(':') {
+            Some((project, name)) => (Some(project), name),
+            None => (None, input),
+        };
+        let mut found: Vec<(i64, &Agent)> = (self.agents.iter())
+            .filter(|a| a.summary.role.is_ordinary())
+            .filter_map(|a| match a.summary.disposition {
+                Some(Disposition::Archived { since_ms }) => Some((since_ms, a)),
+                _ => None,
+            })
+            .filter(|(_, a)| {
+                let (of, handle) = self.last_worktree(a);
+                handle == Some(name) && project.is_none_or(|p| of == Some(p))
+            })
+            .collect();
+        found.sort_by_key(|(since_ms, a)| std::cmp::Reverse((*since_ms, a.id())));
+        found.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// The project's name and the handle of the worktree `agent` is in, or
+    /// was in before it was removed.
+    fn last_worktree<'a>(&'a self, agent: &'a Agent) -> (Option<&'a str>, Option<&'a str>) {
+        if agent.summary.worktree.is_some() {
+            return (agent.project.as_deref(), agent.handle());
+        }
+        // chasmd no longer says, so it is told from where the projects'
+        // worktrees are.
+        let cwd = Path::new(&agent.summary.cwd);
+        let beside =
+            (self.roots.iter()).map(|(id, root)| (id, format!("{root}__worktrees").into()));
+        let linked = (self.worktrees.iter())
+            .filter(|w| self.roots.get(&w.project) != Some(&w.path))
+            .filter_map(|w| Some((&w.project, Path::new(&w.path).parent()?.to_path_buf())));
+        let found = beside
+            .chain(linked)
+            .filter_map(|(id, dir): (_, PathBuf)| {
+                let handle = cwd.strip_prefix(&dir).ok()?.iter().next()?.to_str()?;
+                Some((dir.as_os_str().len(), id, handle))
+            })
+            .max_by_key(|(len, ..)| *len);
+        match found {
+            Some((_, id, handle)) => (self.projects.get(id).map(String::as_str), Some(handle)),
+            None => (None, handle(&agent.summary.cwd)),
         }
     }
 
@@ -236,7 +314,7 @@ impl Agents {
 
     /// The worktree an agent address or a worktree name refers to.
     pub fn removal_worktree(&self, input: &str) -> anyhow::Result<&WorktreeRef> {
-        match self.resolve(input) {
+        match self.resolve_listed(input) {
             Ok(agent) => {
                 let owned = agent.summary.worktree.as_ref();
                 // Session lookup gives the full ID priority over a handle.
@@ -310,6 +388,7 @@ impl Agents {
         Unresolved {
             input: input.to_owned(),
             ambiguous,
+            archived: false,
             candidates: agents
                 .iter()
                 .map(|a| {
@@ -622,6 +701,54 @@ mod tests {
         ]);
         assert_eq!(address(&one, A), "agent-cli");
         assert_eq!(resolved(&one, "agent-cli"), A);
+    }
+
+    #[test]
+    fn an_archived_agent_goes_by_its_removed_worktrees_name_while_nothing_else_does() {
+        let gone = |id, path: &str, since_ms| {
+            Row::Session(SessionSummary {
+                project: None,
+                worktree: None,
+                disposition: Some(Disposition::Archived { since_ms }),
+                ..session(id, "p1", path, 1)
+            })
+        };
+        let side = |of: &str| SessionRole::SideChat {
+            of: of.parse().unwrap(),
+        };
+        let mut rows = vec![
+            project("p1", "chasm"),
+            project("p2", "aven"),
+            worktree("p1", "/code/chasm"),
+            worktree("p2", "/code/aven"),
+            worktree("p2", "/trees/other"),
+            gone(A, "/code/chasm__worktrees/fix/crates", 5),
+            gone(C, "/trees/fix", 7),
+            gone(D, "/code/chasm__worktrees/done", 6),
+        ];
+        // A side chat of it isn't another by that name.
+        let Row::Session(mut chat) = gone(E, "/code/chasm__worktrees/done", 6) else {
+            unreachable!()
+        };
+        chat.role = side(D);
+        rows.push(Row::Session(chat));
+        let agents = Agents::of(&rows);
+        assert_eq!(resolved(&agents, "done"), D);
+        assert_eq!(resolved(&agents, "chasm:fix"), A);
+        assert_eq!(resolved(&agents, "aven:fix"), C);
+        assert!(agents.resolve("crates").is_err());
+        let both = agents.resolve("fix").unwrap_err();
+        assert!(both.ambiguous && both.archived);
+        let listed: Vec<_> = both.candidates.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(listed, [address(&agents, C), address(&agents, A)]);
+
+        // A live agent takes the name, and a worktree without one is still
+        // what `remove` removes.
+        rows.push(worktree("p2", "/trees/done"));
+        let agents = Agents::of(&rows);
+        assert_eq!(agents.removal_worktree("done").unwrap().path, "/trees/done");
+        rows.push(Row::Session(session(B, "p2", "/trees/done", 9)));
+        assert_eq!(resolved(&Agents::of(&rows), "done"), B);
     }
 
     #[test]

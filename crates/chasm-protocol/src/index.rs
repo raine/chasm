@@ -7,6 +7,8 @@ use chasm_model::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::Action;
+
 /// A subagent at work in a session, as the sidebar shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentSummary {
@@ -623,6 +625,30 @@ pub struct FormerCheckout {
     /// puts it back at this path, so its sessions go on there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+}
+
+impl FormerCheckout {
+    /// What brings the checkout, one of `project`, back at its path, so
+    /// that its sessions go on there; `None` if nothing does.
+    pub fn way_back(&self, project: &ProjectId) -> Option<Action> {
+        if self.available {
+            return None;
+        }
+        match (&self.branch, &self.snapshot) {
+            (Some(branch), _) if self.can_recreate => Some(Action::RecreateWorktree {
+                worktree: WorktreeRef {
+                    project: project.clone(),
+                    path: self.path.clone(),
+                },
+                branch: branch.clone(),
+            }),
+            (_, Some(snapshot)) => Some(Action::RestoreWorktree {
+                project: project.clone(),
+                snapshot: snapshot.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

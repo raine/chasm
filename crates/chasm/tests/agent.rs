@@ -1149,6 +1149,74 @@ fn wait_until_gone(chasm: &Chasm) {
     }
 }
 
+/// A prompt to a worker that merged and was archived, by its worktree's
+/// name, brings both back, and its turn is reported to the sender. Once
+/// nothing is left to bring the worktree back from, it says so and leaves
+/// the worker archived.
+#[test]
+fn a_prompt_brings_a_merged_worker_back_with_its_worktree() {
+    let mut chasm = Chasm::prepare("send-archived", 4);
+    // Where the fake keeps the transcript it goes on from.
+    let claude = chasm.home.path().join("claude-config");
+    chasm.vars.push(("CLAUDE_CONFIG_DIR", claude.into()));
+    chasm.up();
+    let chasm = merging_in(chasm, "true");
+    let boss = ids(&chasm)[0].clone();
+    wait_until_gone(&chasm);
+    let path = chasm.repo.with_file_name("proj__worktrees").join("kid");
+    assert!(!path.exists());
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&chasm.repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let archived = || {
+        let listed = list_json(&chasm, &["--archived"]);
+        let kid = listed.iter().find(|a| a["session"] != boss.as_str());
+        kid.unwrap()["state"] == "archived"
+    };
+    wait_for("the worker's archiving", archived);
+
+    let send = |prompt: &str| {
+        chasm
+            .command(&["agent", "send", "kid", prompt])
+            .env("CHASM_SESSION", &boss)
+            .output()
+            .unwrap()
+    };
+    let out = send("run test -e fix && touch again");
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("restored kid and its worktree"),
+        "{}",
+        text(&out)
+    );
+    wait_for("the worker's turn in its worktree", || {
+        path.join("again").exists()
+    });
+    let reports = || read_agent(&chasm, "proj");
+    wait_for("the second report", || {
+        prompt_count(&reports(), "Agent kid finished its turn") == 2
+    });
+
+    chasm.ok(&["agent", "remove", "kid", "-f"]);
+    for snapshot in git(&["for-each-ref", "--format=%(refname)", "refs/chasm/removed"]).lines() {
+        git(&["update-ref", "-d", snapshot]);
+    }
+    let out = send("done more");
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("no snapshot of it is left"),
+        "{}",
+        text(&out)
+    );
+    assert!(archived());
+}
+
 /// What the worker changes after the merge keeps the worktree.
 #[test]
 fn a_merged_worktree_changed_since_stays() {
